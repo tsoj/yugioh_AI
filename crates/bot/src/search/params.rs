@@ -12,7 +12,7 @@ pub const DEPTH_NO_CLOCK: i32 = 2;
 /// `card_sets`), and a one-card selection at the root; the root's width 3 -> 5 by SPSA run 1, see
 /// FUTILITY_MARGIN)
 pub const CARD_WIDTH: usize = 3;
-pub const ROOT_CARD_WIDTH: usize = 8;
+pub const ROOT_CARD_WIDTH: usize = 10;
 /// (the root's other decisions, `root_candidates`: at most this many choices of several cards,
 /// tributes, sums, places, orders or counters, the subsets among the rules' first
 /// ROOT_COMBO_CARDS cards or places; a sum's search for valid selections stops after SUM_STEPS;
@@ -20,6 +20,8 @@ pub const ROOT_CARD_WIDTH: usize = 8;
 /// (`Tune::root_combo_*`); the sets of cards below the root and the sums keep these)
 pub const ROOT_COMBO_WIDTH: usize = 5;
 pub const ROOT_COMBO_CARDS: usize = 6;
+/// (the root's, OpenBench SPSA tune 37)
+pub const ROOT_COMBO_ROOT_CARDS: usize = 5;
 pub const SUM_STEPS: usize = 20_000;
 
 // time management
@@ -34,10 +36,10 @@ pub const GROWTH_MAX_WEIGHT: f64 = 200.0;
 /// per new search; the slope of log2 nodes per ply while the depths have hardly differed (the
 /// nodes' growth per iteration, GROWTH_PRIOR); the depths' variance from which the fitted slope
 /// counts; the fitted slope's maximum.
-pub const EFFORT_DECAY: f64 = 61.0 / 64.0;
-pub const EFFORT_PRIOR_SLOPE: f64 = 0.678; // (log2 1.6)
-pub const EFFORT_MIN_DEPTH_VARIANCE: f64 = 1.0;
-pub const EFFORT_MAX_SLOPE: f64 = 4.0;
+pub const EFFORT_DECAY: f64 = 0.969064330733779;
+pub const EFFORT_PRIOR_SLOPE: f64 = 0.6834240374892501;
+pub const EFFORT_MIN_DEPTH_VARIANCE: f64 = 1.0275552954433465;
+pub const EFFORT_MAX_SLOPE: f64 = 4.252120947355983;
 /// (the hard deadline: max(budget, min(HARD_FACTOR * budget, HARD_SHARE * the clock)), but at most
 /// HARD_MAX_SHARE of the clock and at least TIME_BUFFER before it runs out; an iteration it
 /// interrupts is dropped, and without a completed one the rules' first choice is played)
@@ -68,9 +70,9 @@ pub const TT_BITS: u32 = 16;
 pub const HIST_BITS: u32 = 14;
 /// (the history table's decay per decision; a cutoff's bonus is depth^HIST_EXPONENT, the moves
 /// tried before it share HIST_MALUS times that as a penalty)
-pub const HIST_DECAY: f64 = 0.5;
-pub const HIST_EXPONENT: f64 = 2.0;
-pub const HIST_MALUS: f64 = 1.0;
+pub const HIST_DECAY: f64 = 0.45403175392774237;
+pub const HIST_EXPONENT: f64 = 1.7625161239363285;
+pub const HIST_MALUS: f64 = 0.9017312684534254;
 
 /// (the null window's width, 1 LP: the smallest step of a value)
 pub const NULL_WINDOW: f64 = 1.0;
@@ -78,7 +80,7 @@ pub const NULL_WINDOW: f64 = 1.0;
 /// for the moves after the first LMR_MIN_MOVE_COUNTER, with a null window: SPRT H1 +19.1 +/- 14.9 at 1204 games, 2026-10-13; the
 /// null window +11.1 +/- 8.8 at 3074 games at 1000 nodes, 2026-10-16. Depths are fractional)
 pub const LMR_MIN_MOVE_COUNTER: usize = 2;
-pub const LMR_REDUCTION: f64 = 1.0;
+pub const LMR_REDUCTION: f64 = 1.1926895645828277;
 /// (futility pruning up to this depth, margin FUTILITY_MARGIN + FUTILITY_MARGIN_PER_PLY * depth:
 /// 5 + 2 * depth points of the mover2 eval (1 point = 116.68 LP), chosen for +2 plies at 3000
 /// nodes (mean depth 9.65 -> 12.37); SPRT vs lmr,predict H1, +19.4 +/- 13.5 at 1364 games. The
@@ -86,10 +88,12 @@ pub const LMR_REDUCTION: f64 = 1.0;
 /// alpha was 49, 52, 55, 72 points at depth 1-4: a margin about ten times larger (SPRT stopped
 /// near zero). Then SPSA run 1 (bot-spsa, 1000 nodes vs a 2000-node reference, 3000
 /// iterations; validation loss 538 -> ~500): margins 583.4 -> 546.6 and 233.4 -> 228.1 LP, root
-/// card width 3 -> 5; SPRT at 20+0.2 H1, +17.8 +/- 12.8 at 1484 games, 2026-10-18)
-pub const FUTILITY_MAX_DEPTH: f64 = 8.0;
-pub const FUTILITY_MARGIN: f64 = 546.633177069564;
-pub const FUTILITY_MARGIN_PER_PLY: f64 = 228.1061522305487;
+/// card width 3 -> 5; SPRT at 20+0.2 H1, +17.8 +/- 12.8 at 1484 games, 2026-10-18). The
+/// search's tunable values (`Tune`) since then: OpenBench SPSA tune 37 (10000 iterations,
+/// NpsAdjustedN=5000), https://ygobench.tsoj.page/tune/37/
+pub const FUTILITY_MAX_DEPTH: f64 = 7.906924980710437;
+pub const FUTILITY_MARGIN: f64 = 479.60765411023635;
+pub const FUTILITY_MARGIN_PER_PLY: f64 = 248.40830188790756;
 
 // The search features that failed their SPRTs and their parameters were removed on 2026-10-18
 // (pvs, rfp, rfpall, conthist, qsearch, narrowext, killers, nullmove, online, lmrlog, resample,
@@ -174,7 +178,7 @@ tunable! {
     card_width: usize = CARD_WIDTH, |v| count(v).max(1), (1.0, 20.0);
     root_card_width: usize = ROOT_CARD_WIDTH, |v| count(v).max(1), (1.0, 40.0);
     root_combo_width: usize = ROOT_COMBO_WIDTH, |v| count(v).max(1), (1.0, 40.0);
-    root_combo_cards: usize = ROOT_COMBO_CARDS, |v| count(v).max(1), (1.0, 20.0);
+    root_combo_cards: usize = ROOT_COMBO_ROOT_CARDS, |v| count(v).max(1), (1.0, 20.0);
     lmr_min_move_counter: usize = LMR_MIN_MOVE_COUNTER, count, (0.0, 20.0);
     lmr_reduction: f64 = LMR_REDUCTION, |v| v.max(0.0), (0.0, 4.0);
     futility_max_depth: f64 = FUTILITY_MAX_DEPTH, |v| v, (0.0, 30.0);
