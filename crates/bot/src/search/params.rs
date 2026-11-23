@@ -25,6 +25,12 @@ pub const ROOT_COMBO_ROOT_CARDS: usize = 5;
 pub const SUM_STEPS: usize = 20_000;
 
 // time management
+/// the search's budget per searched decision: (remaining - the reserve) / MOVES_TO_GO + the clock's mean gain
+/// between two searches (measured: the increments of the decisions in between, hidden ones too,
+/// less what they and the searched decision's own overhead took; before any, CLOCK_GAIN_PRIOR
+/// searches' worth of one increment each)
+pub const MOVES_TO_GO: f64 = 20.0;
+pub const CLOCK_GAIN_PRIOR: f64 = 2.0;
 /// (the next iteration starts only if it is expected to end within the time budget: by this
 /// iteration's time and the depth's node growth from the previous iteration, learned across
 /// searches. The prior of that growth, its weight in iterations, and the most weight the observed
@@ -32,10 +38,10 @@ pub const SUM_STEPS: usize = 20_000;
 pub const GROWTH_PRIOR: f64 = 1.6;
 pub const GROWTH_PRIOR_WEIGHT: f64 = 4.0;
 pub const GROWTH_MAX_WEIGHT: f64 = 200.0;
-/// Move ordering by effort (`tt::effort_order`): a move's earlier searches count this much more
+/// (move ordering by effort (`tt::effort_order`): a move's earlier searches count this much more
 /// per new search; the slope of log2 nodes per ply while the depths have hardly differed (the
 /// nodes' growth per iteration, GROWTH_PRIOR); the depths' variance from which the fitted slope
-/// counts; the fitted slope's maximum.
+/// counts; the fitted slope's maximum)
 pub const EFFORT_DECAY: f64 = 0.969064330733779;
 pub const EFFORT_PRIOR_SLOPE: f64 = 0.6834240374892501;
 pub const EFFORT_MIN_DEPTH_VARIANCE: f64 = 1.0275552954433465;
@@ -60,8 +66,9 @@ pub const TM_STABILITY_MIN: f64 = 0.7160;
 pub const TM_SCALE_NORM: f64 = 0.556;
 
 /// The hard limit's seconds for a decision with `budget` seconds and `remaining` on the clock.
-pub fn hard_limit(budget: f64, remaining: f64) -> f64 {
-    budget.max((HARD_FACTOR * budget).min(HARD_SHARE * remaining)).min(HARD_MAX_SHARE * remaining).min(remaining - TIME_BUFFER).max(0.0)
+pub fn hard_limit(budget: f64, remaining: f64, tune: &Tune) -> f64 {
+    let hard = budget.max((tune.hard_factor * budget).min(tune.hard_share * remaining));
+    hard.min(tune.hard_max_share * remaining).min(remaining - TIME_BUFFER).max(0.0)
 }
 
 /// (prompts answered by the rules between two plies)
@@ -108,7 +115,7 @@ macro_rules! tunable {
     ($($name:ident: $ty:ty = $default:expr, $bound:expr, $range:expr;)*) => {
         /// The search parameters that can be set at run time (for tuning: `bot-spsa`, or OpenBench
         /// SPSA by bot options): by default the constants above; $BOT_TUNE as "name=value,..."
-        /// overrides some (read once). Time management is not among them.
+        /// overrides some (read once).
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub struct Tune {
             $(pub $name: $ty,)*
@@ -191,6 +198,20 @@ tunable! {
     effort_prior_slope: f64 = EFFORT_PRIOR_SLOPE, |v| v.max(0.0), (0.0, 8.0);
     effort_min_depth_variance: f64 = EFFORT_MIN_DEPTH_VARIANCE, |v| v.max(0.0), (0.0, 100.0);
     effort_max_slope: f64 = EFFORT_MAX_SLOPE, |v| v.max(0.0), (0.0, 16.0);
+    moves_to_go: f64 = MOVES_TO_GO, |v| v.max(1.0), (1.0, 200.0);
+    clock_gain_prior: f64 = CLOCK_GAIN_PRIOR, |v| v.max(0.0), (0.0, 100.0);
+    hard_factor: f64 = HARD_FACTOR, |v| v.max(1.0), (1.0, 20.0);
+    hard_share: f64 = HARD_SHARE, |v| v.clamp(0.0, 1.0), (0.0, 1.0);
+    hard_max_share: f64 = HARD_MAX_SHARE, |v| v.clamp(0.0, 1.0), (0.0, 1.0);
+    growth_prior: f64 = GROWTH_PRIOR, |v| v.max(1.0), (1.0, 10.0);
+    growth_prior_weight: f64 = GROWTH_PRIOR_WEIGHT, |v| v.max(0.01), (0.01, 100.0);
+    growth_max_weight: f64 = GROWTH_MAX_WEIGHT, |v| v.max(1.0), (1.0, 10_000.0);
+    tm_nodes_base: f64 = TM_NODES_BASE, |v| v, (0.0, 10.0);
+    tm_nodes_per_fraction: f64 = TM_NODES_PER_FRACTION, |v| v, (0.0, 10.0);
+    tm_nodes_min: f64 = TM_NODES_MIN, |v| v.max(0.0), (0.0, 10.0);
+    tm_stability_base: f64 = TM_STABILITY_BASE, |v| v, (0.0, 10.0);
+    tm_stability_per_iteration: f64 = TM_STABILITY_PER_ITERATION, |v| v, (0.0, 1.0);
+    tm_stability_min: f64 = TM_STABILITY_MIN, |v| v.max(0.0), (0.0, 10.0);
 }
 
 impl Tune {

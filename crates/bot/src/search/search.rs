@@ -46,8 +46,8 @@ struct Growth {
 }
 
 impl Growth {
-    fn prior() -> Growth {
-        Growth { log_sum: GROWTH_PRIOR.ln() * GROWTH_PRIOR_WEIGHT, weight: GROWTH_PRIOR_WEIGHT }
+    fn prior(tune: &Tune) -> Growth {
+        Growth { log_sum: tune.growth_prior.ln() * tune.growth_prior_weight, weight: tune.growth_prior_weight }
     }
 
     fn expected(&self) -> f64 {
@@ -55,11 +55,11 @@ impl Growth {
     }
 
     /// An iteration of `nodes` after one of `previous_nodes`.
-    fn observe(&mut self, nodes: u64, previous_nodes: u64) {
+    fn observe(&mut self, nodes: u64, previous_nodes: u64, max_weight: f64) {
         self.log_sum += (nodes.max(1) as f64 / previous_nodes.max(1) as f64).ln();
         self.weight += 1.0;
-        if self.weight > GROWTH_MAX_WEIGHT {
-            let k = GROWTH_MAX_WEIGHT / self.weight;
+        if self.weight > max_weight {
+            let k = max_weight / self.weight;
             (self.log_sum, self.weight) = (self.log_sum * k, self.weight * k);
         }
     }
@@ -89,7 +89,7 @@ pub struct AlphaBeta {
     /// by root move: its value in that iteration (exact only for the best, or with
     /// `SearchParams::exact_root`; None: not searched, as a card beyond the root's width)
     pub last_root_values: Vec<Option<f64>>,
-    /// by depth, kept across searches
+    /// by depth, kept across searches (from the tune's prior at the first search)
     growth: Vec<Growth>,
     /// the last search's greatest height (plies below the root), and the height its main line (the
     /// first move at every node) reached in the last completed iteration
@@ -119,7 +119,7 @@ impl Default for AlphaBeta {
             tune: Tune::from_env(),
             last_value: f64::NAN,
             last_root_values: Vec::new(),
-            growth: vec![Growth::prior(); MAX_DEPTH as usize + 2],
+            growth: Vec::new(),
             seldepth: 0,
             pv_height: 0,
             extension: Extension::default(),
@@ -150,6 +150,9 @@ pub struct SearchParams {
 
 impl AlphaBeta {
     fn growth(&mut self, depth: i32) -> &mut Growth {
+        if self.growth.is_empty() {
+            self.growth = vec![Growth::prior(&self.tune); MAX_DEPTH as usize + 2];
+        }
         let last = self.growth.len() - 1;
         &mut self.growth[(depth as usize).min(last)]
     }
@@ -173,7 +176,7 @@ impl AlphaBeta {
         let start_time = Instant::now() - Duration::from_secs_f64(p.elapsed);
         let mut policies = [Heuristic::new(p.seeds[0] as i128, 0), Heuristic::new(p.seeds[1] as i128, 1)];
         policies[root_prompt.player().unwrap_or(0) as usize].hint = p.hint;
-        let stop_time = p.budget.map(|b| start_time + Duration::from_secs_f64(hard_limit(b, p.clock_remaining)));
+        let stop_time = p.budget.map(|b| start_time + Duration::from_secs_f64(hard_limit(b, p.clock_remaining, &self.tune)));
         let max_nodes = p.max_nodes.map(|n| self.nodes + n);
         (self.seldepth, self.pv_height) = (0, 0);
         let mut state = SearchState { tables: self, policies, stop_time, max_nodes };
@@ -267,11 +270,11 @@ impl TimeManager {
     /// After a completed iteration at `depth` whose best move is `best` (`previous_best` the one
     /// before): less time when it took most of the nodes, or has stayed the best for several
     /// iterations; more when it did not. Returns its share of the nodes.
-    fn update(&mut self, depth: i32, best: usize, previous_best: usize) -> f64 {
+    fn update(&mut self, depth: i32, best: usize, previous_best: usize, tune: &Tune) -> f64 {
         self.stable = if best == previous_best && depth > 1 { self.stable + 1 } else { 0 };
         let fraction = self.root_nodes[best] as f64 / self.root_nodes.iter().sum::<u64>().max(1) as f64;
-        let by_nodes = (TM_NODES_BASE - TM_NODES_PER_FRACTION * fraction).max(TM_NODES_MIN);
-        let by_stability = (TM_STABILITY_BASE - TM_STABILITY_PER_ITERATION * self.stable as f64).max(TM_STABILITY_MIN);
+        let by_nodes = (tune.tm_nodes_base - tune.tm_nodes_per_fraction * fraction).max(tune.tm_nodes_min);
+        let by_stability = (tune.tm_stability_base - tune.tm_stability_per_iteration * self.stable as f64).max(tune.tm_stability_min);
         self.scale = TM_SCALE_NORM * by_nodes * by_stability;
         fraction
     }
@@ -395,13 +398,14 @@ impl SearchState<'_> {
             let Some(best) = iteration.best else { break };
             let (nodes, secs) = (self.tables.nodes - nodes_before, time.elapsed() - start);
             if depth > 1 {
-                self.tables.growth(depth).observe(nodes, last_nodes);
+                let max_weight = self.tables.tune.growth_max_weight;
+                self.tables.growth(depth).observe(nodes, last_nodes, max_weight);
             }
             if std::env::var_os("BOT_DEBUG_ITERS").is_some() {
                 eprintln!("iter {depth} {nodes} {secs:.6} {:.6} {} {:.3}", time.elapsed(), time.budget.unwrap_or(0.0), self.tables.growth(depth + 1).expected());
             }
             (last_nodes, last_secs) = (nodes, secs);
-            self.tables.best_fraction = time.update(depth, best, best_move);
+            self.tables.best_fraction = time.update(depth, best, best_move, &self.tables.tune);
             self.tables.tm_scale = time.scale;
             (best_move, completed_depth) = (best, depth);
             self.tables.pv_height = self.tables.pv_height_now;

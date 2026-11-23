@@ -30,12 +30,6 @@ use ygo_core::duel::Duel;
 
 /// public facts an approximate reconstruction may get wrong to be searched on
 pub const MAX_APPROX_DIFFS: usize = 4;
-/// alphabeta's budget per searched decision: (remaining - the reserve) / MOVES_TO_GO + the clock's mean gain
-/// between two searches (measured: the increments of the decisions in between, hidden ones too,
-/// less what they and the searched decision's own overhead took; before any, CLOCK_GAIN_PRIOR
-/// searches' worth of one increment each)
-pub const MOVES_TO_GO: f64 = 20.0;
-pub const CLOCK_GAIN_PRIOR: f64 = 2.0;
 /// (the reconstruction before a search cannot be stopped, and a slow one can take several times a
 /// short clock's increment: the reserve is this many of the game's slowest reconstruction. A search
 /// only with more than TIME_BUFFER past the reserve on the clock, and the budget does not count it)
@@ -225,9 +219,10 @@ impl BeliefSearchBot {
     }
 
     fn budget(&self, clock: Option<(f64, f64)>) -> Option<f64> {
+        let tune = self.search.tune();
         clock.map(|(remaining, inc)| {
-            let gain = (self.clock_gains.0 + CLOCK_GAIN_PRIOR * inc) / (self.clock_gains.1 + CLOCK_GAIN_PRIOR);
-            ((remaining - self.reserve()).max(0.0) / MOVES_TO_GO + gain).max(0.0)
+            let gain = (self.clock_gains.0 + tune.clock_gain_prior * inc) / (self.clock_gains.1 + tune.clock_gain_prior);
+            ((remaining - self.reserve()).max(0.0) / tune.moves_to_go + gain).max(0.0)
         })
     }
 
@@ -264,7 +259,7 @@ impl BeliefSearchBot {
         let t0 = Instant::now();
         let budget = self.budget(clock);
         // (a reconstruction past the search's hard limit gives up: the rules' player answers)
-        let timeout = clock.zip(budget).map(|((remaining, _), b)| std::time::Duration::from_secs_f64(hard_limit(b, remaining)));
+        let timeout = clock.zip(budget).map(|((remaining, _), b)| std::time::Duration::from_secs_f64(hard_limit(b, remaining, &self.search.tune())));
         let Some((duel, core_prompt)) = self.search_duel(prompt, state, timeout) else {
             self.failures += 1;
             return None;
