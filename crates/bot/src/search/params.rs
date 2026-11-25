@@ -25,19 +25,20 @@ pub const ROOT_COMBO_ROOT_CARDS: usize = 5;
 pub const SUM_STEPS: usize = 20_000;
 
 // time management
+// (the tunable values (`Tune`): OpenBench SPSA tune 40 (30+0.3), https://ygobench.tsoj.page/tune/40/)
 /// the search's budget per searched decision: (remaining - the reserve) / MOVES_TO_GO + the clock's mean gain
 /// between two searches (measured: the increments of the decisions in between, hidden ones too,
 /// less what they and the searched decision's own overhead took; before any, CLOCK_GAIN_PRIOR
 /// searches' worth of one increment each)
-pub const MOVES_TO_GO: f64 = 20.0;
-pub const CLOCK_GAIN_PRIOR: f64 = 2.0;
+pub const MOVES_TO_GO: f64 = 18.946800484596675;
+pub const CLOCK_GAIN_PRIOR: f64 = 1.8728424038231624;
 /// (the next iteration starts only if it is expected to end within the time budget: by this
 /// iteration's time and the depth's node growth from the previous iteration, learned across
 /// searches. The prior of that growth, its weight in iterations, and the most weight the observed
 /// growths keep, so that the table follows the game)
-pub const GROWTH_PRIOR: f64 = 1.6;
-pub const GROWTH_PRIOR_WEIGHT: f64 = 4.0;
-pub const GROWTH_MAX_WEIGHT: f64 = 200.0;
+pub const GROWTH_PRIOR: f64 = 1.587406384110851;
+pub const GROWTH_PRIOR_WEIGHT: f64 = 3.85707622284202;
+pub const GROWTH_MAX_WEIGHT: f64 = 210.1098684662689;
 /// (move ordering by effort (`tt::effort_order`): a move's earlier searches count this much more
 /// per new search; the slope of log2 nodes per ply while the depths have hardly differed (the
 /// nodes' growth per iteration, GROWTH_PRIOR); the depths' variance from which the fitted slope
@@ -49,19 +50,19 @@ pub const EFFORT_MAX_SLOPE: f64 = 4.252120947355983;
 /// (the hard deadline: max(budget, min(HARD_FACTOR * budget, HARD_SHARE * the clock)), but at most
 /// HARD_MAX_SHARE of the clock and at least TIME_BUFFER before it runs out; an iteration it
 /// interrupts is dropped, and without a completed one the rules' first choice is played)
-pub const HARD_FACTOR: f64 = 3.0;
-pub const HARD_SHARE: f64 = 0.25;
-pub const HARD_MAX_SHARE: f64 = 0.5;
+pub const HARD_FACTOR: f64 = 3.0921346873495783;
+pub const HARD_SHARE: f64 = 0.25147808592573156;
+pub const HARD_MAX_SHARE: f64 = 0.4980217784671793;
 pub const TIME_BUFFER: f64 = 0.05;
 /// (the budget's scale after each iteration, Reckless's: max(TM_NODES_MIN, TM_NODES_BASE -
 /// TM_NODES_PER_FRACTION * the best move's share of the root's nodes) times max(TM_STABILITY_MIN,
 /// TM_STABILITY_BASE - TM_STABILITY_PER_ITERATION * the iterations it has stayed the best))
-pub const TM_NODES_BASE: f64 = 3.1838;
-pub const TM_NODES_PER_FRACTION: f64 = 2.6554;
-pub const TM_NODES_MIN: f64 = 0.5460;
-pub const TM_STABILITY_BASE: f64 = 1.2881;
-pub const TM_STABILITY_PER_ITERATION: f64 = 0.0440;
-pub const TM_STABILITY_MIN: f64 = 0.7160;
+pub const TM_NODES_BASE: f64 = 3.260400532421144;
+pub const TM_NODES_PER_FRACTION: f64 = 2.646146923626556;
+pub const TM_NODES_MIN: f64 = 0.5485327759527682;
+pub const TM_STABILITY_BASE: f64 = 1.2603090661211604;
+pub const TM_STABILITY_PER_ITERATION: f64 = 0.04567153052119374;
+pub const TM_STABILITY_MIN: f64 = 0.7209183432629163;
 /// (times this: the scale's mean on the bench's searches was 1.8 without it, 1 with it)
 pub const TM_SCALE_NORM: f64 = 0.556;
 
