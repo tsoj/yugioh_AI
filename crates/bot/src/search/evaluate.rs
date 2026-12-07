@@ -666,6 +666,12 @@ impl LearnedEval {
         self.cards.is_some()
     }
 
+    /// A card's strengths in the card term by bucket (hand, GY, field; in the net's points, about LP
+    /// with the card term on the output), None for a code without a value.
+    pub fn card_strength(&self, code: u32) -> Option<[f64; 3]> {
+        self.strength.get(&code).copied()
+    }
+
     /// The card term's inputs for `mover` (empty without the term).
     pub fn card_inputs(&self, d: &mut Duel, mover: u32) -> Vec<f64> {
         let Some(term) = &self.cards else { return Vec::new() };
