@@ -122,12 +122,15 @@ during a run does not change it.
 
 The bot's models are in `crates/bot/models/` and compiled in. To make them again:
 
-- The evaluation `eval_mover2_sprt2r23obr_cardstable_vf097_64.json`: SPRT records →
+- The evaluation `eval_mover2_sprt2r23ob2_cardstable_vf097_64.json`: SPRT records →
   `scripts/collect_sprt_games.py` → `bot-refeature --features mover2` →
   `scripts/sprt_games_to_npz.py` (with rounds 2 and 3: `bot-datagen` →
   `scripts/eval_mover_features.py`, in `runs/data/rounds23/`). The card term: the same games →
   `bot-refeature --features cards` → `scripts/eval_cards/sprt_cards_to_npz.py` (and
   `scripts/eval_cards/embed_effects.py --clean --codes CARDS.npz`: which cards have an effect).
+  The OpenBench records (ygobench.tsoj.page, `api/pgns/<test>/`): `bot-refeature --features
+  mover2,cards` → `scripts/add_games_to_npz.py parse`, then `build` onto that npz (`--x-dtype
+  float16`; `runs/data/ob2/run.sh`).
   Then `scripts/train_eval_mover.py --dims 64 --held 400 --drop-onesided --lam 0.5 --cards
   CARDS.npz --effects EFFECTS.npz --card-out --card-free --card-wd 0.0001 --value-filter forward
   --value-decay 0.97` (the search value's target: a mean of the game's later search values).
