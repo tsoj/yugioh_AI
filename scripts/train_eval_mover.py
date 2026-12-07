@@ -70,12 +70,15 @@ ap.add_argument("--card-decorr", type=float, default=0.0, help="weight of a pena
 ap.add_argument("--card-holdout", type=float, default=0.0, help="(diagnostic) this share of the codes with an effect left out of the card term in training; the reports also with them in: does the card term carry over to unseen cards")
 ap.add_argument("--card-hidden", default="", help="hidden layers (ReLU) before the card term's strengths, their widths as a comma list (e.g. 32,32; empty: none)")
 ap.add_argument("--threads", type=int, default=0, help="torch's CPU threads (0: its default)")
+ap.add_argument("--vram-gb", type=float, default=0, help="at most this much device memory (GB; 0: no cap): the allocator frees its cache before it takes more, and an allocation past it fails instead of starving the desktop")
 ap.add_argument("--fold",help="I/N: hold out the I-th of N folds of the deck pairs instead of --held of them")
 args = ap.parse_args()
 hidden = [int(w) for w in args.dims.split(",")] if args.dims else [args.hidden] * args.layers
 args.layers = len(hidden)
 torch.manual_seed(args.seed)
 dev = "cuda" if torch.cuda.is_available() else "cpu"
+if args.vram_gb and dev == "cuda":
+    torch.cuda.set_per_process_memory_fraction(min(1.0, args.vram_gb * 2**30 / torch.cuda.get_device_properties(0).total_memory))
 if args.threads:
     torch.set_num_threads(args.threads)
 
@@ -329,7 +332,8 @@ if card_params:
     rest = [card_c, card_m] + ([p_ for p_ in card_first if all(p_ is not f_ for f_ in first)] + [card_w] if card_hid else [])
     groups += [{"params": first, "weight_decay": args.card_wd}, {"params": rest}]
 opt = torch.optim.Adam(groups, lr=args.lr)
-tr_idx = torch.tensor(np.nonzero(is_tr)[0], device=dev)
+# (with --host-x the training rows' order on the host too: a batch at a time on the device)
+tr_idx = torch.tensor(np.nonzero(is_tr)[0], device=zdev)
 N = len(tr_idx)
 bce = torch.nn.functional.binary_cross_entropy_with_logits
 
@@ -427,9 +431,9 @@ print(f"{len(X)} rows, K {K:.1f} (per set: {', '.join(f'{v_:.1f}' for v_ in Ks.v
 print(f"baselines rank held-pairs: static {ranking(static, is_hp):.4f} search {ranking(value, is_hp):.4f}")
 B = 8192
 for ep in range(args.epochs):
-    perm = tr_idx[torch.randperm(N, device=dev)]
+    perm = tr_idx[torch.randperm(N, device=zdev)]
     for i in range(0, N, B):
-        b = perm[i:i + B]
+        b = perm[i:i + B].to(dev)
         if args.card_decorr:
             cs = card_x(b).sum(1)
             l_res, l_val = loss_of(b, weighted=args.balance_wins, v=net(z_of(b)).squeeze(-1) + cs)
