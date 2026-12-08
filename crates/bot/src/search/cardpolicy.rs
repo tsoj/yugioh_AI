@@ -162,22 +162,22 @@ pub fn card_features(d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize])
     out
 }
 
-/// The default policy (scripts/train_policy_played.py card --hidden 256 --ref-weight 0.25): the
+/// The default policy (scripts/train_policy_played.py card --hidden 16 --ref-weight 0.25): the
 /// search's answers in 11.6M one-card selections of the OpenBench records (tests 1-42,
 /// `bot-card-refs --played`), and runs/data/card_refs/r3_indep.jsonl's references (every card
-/// searched at 2000 nodes). Held out, the references (4739): the best card first 0.534 (the rules
-/// 0.442; the earlier policy of the references alone 0.495), in the first 3 0.873 (0.813; 0.854);
-/// regret of the best of the first 3 201 LP (353; 240).
-const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256.json");
+/// searched at 2000 nodes). Held out, the references (4739): the best card first 0.506 (the rules
+/// 0.442; the earlier policy of the references alone 0.495), in the first 3 0.862 (0.813; 0.854);
+/// regret of the best of the first 3 222 LP (353; 240).
+const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h16.json");
 
-/// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 256
+/// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 16
 /// --ref-weight 4: the search's answers in 634k decisions of several cards and sums of the
 /// OpenBench records, and runs/data/set_refs/s2_indep.jsonl + s2_indep_sums.jsonl's references
 /// (every candidate searched at 2000 nodes; tributes too). Held out, the references: the best set
 /// first / in the first 3 / regret of the first and of the best of the first 3 (LP): several cards
-/// 0.550 / 0.893 / 742 / 137 (the earlier policy of the references alone: 0.552 / 0.877 / 755 /
-/// 153), sums 0.618 / 0.957 / 681 / 64 (0.596 / 0.957 / 775 / 62). Not used for tributes.
-const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1_h256.json");
+/// 0.529 / 0.880 / 797 / 159 (the earlier policy of the references alone: 0.552 / 0.877 / 755 /
+/// 153), sums 0.599 / 0.953 / 802 / 70 (0.596 / 0.957 / 775 / 62). Not used for tributes.
+const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1_h16.json");
 
 /// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1).
 /// A set policy's set of cards: its cards' scores, plus `size` per card and `finish` for none.
@@ -210,14 +210,14 @@ pub fn set_policy_applies(prompt: &Msg) -> bool {
 /// built-in DEFAULT_SET_POLICY otherwise.
 pub fn set_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_pl1_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_pl1_h16.json")).as_ref()
 }
 
 /// The card policy in use (read once): $BOT_CARD_POLICY's JSON file if set ("none": none, the
 /// rules' order), the built-in DEFAULT_POLICY otherwise.
 pub fn card_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h16.json")).as_ref()
 }
 
 impl CardPolicy {
