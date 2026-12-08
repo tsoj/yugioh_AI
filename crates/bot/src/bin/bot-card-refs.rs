@@ -26,6 +26,22 @@
 //! `placepolicy::place_features` (`available_places`' order), and "sets": each candidate's zones.
 //! --types T,T: only these types (as "type"). --independent: each candidate's value in a search of
 //! its own (`exact_values`).
+//!
+//!   bot-card-refs OUT.jsonl --games FILE [...] --played [--positions N]
+//!
+//! No search: every decision of the games that the card policy or the set policy orders, with the
+//! answer the game's player gave (in the records of bot games: the search's choice). A row:
+//! {"file", "line", "k", "type", "player", "hint", "order": the rules' order of the cards,
+//! "features": each card's `cardpolicy::card_features`, "played": the answer's index (a one-card
+//! selection: the card's; several cards, a sum: in "sets", each root candidate's cards, the
+//! answer's added if missing), "strengths": each card's in the default eval's card term
+//! (`LearnedEval::card_strength`, null without)}.
+//!
+//!   bot-card-refs OUT.jsonl --strengths ROWS.jsonl [--jobs N]
+//!
+//! ROWS's card selection rows (of this tool) with "strengths" added as above (each position
+//! replayed from its game); a row whose position differs (its features not this build's) is left
+//! out and counted.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -42,11 +58,12 @@ use bot::heuristic::Heuristic;
 use ygo_arbiter::messages::Msg;
 use ygo_arbiter::observe::to_core_response;
 use ygo_arbiter::pyrandom::PyRandom;
-use bot::search::cardpolicy::{card_features, card_policy_applies, selection_cards};
+use bot::search::cardpolicy::{card_features, card_policy_applies, selection_cards, set_policy_applies};
 use ygo_arbiter::actions::Response;
 use ygo_arbiter::actions::available_places;
 use bot::search::movegen::{is_searched, root_candidates};
 use bot::search::placepolicy::place_features;
+use bot::search::evaluate::LearnedEval;
 use bot::search::{AlphaBeta, SearchParams, Tune, candidates};
 
 #[global_allocator]
@@ -59,6 +76,7 @@ const REF_EXACT_NODES_FACTOR: u64 = 50;
 struct Args {
     out: PathBuf,
     games: Vec<PathBuf>,
+    strengths: Option<PathBuf>,
     positions: usize,
     per_game: usize,
     ref_nodes: u64,
@@ -67,6 +85,7 @@ struct Args {
     decisions: bool,
     types: Option<Vec<String>>,
     independent: bool,
+    played: bool,
 }
 
 fn usage(msg: &str) -> ! {
@@ -81,6 +100,7 @@ fn parse_args() -> Args {
     let mut a = Args {
         out: out.into(),
         games: vec![],
+        strengths: None,
         positions: 20000,
         per_game: 2,
         ref_nodes: 2000,
@@ -89,16 +109,18 @@ fn parse_args() -> Args {
         decisions: false,
         types: None,
         independent: false,
+        played: false,
     };
     let mut i = 1;
     while i < argv.len() {
         let k = argv[i].as_str();
-        if k == "--decisions" || k == "--independent" {
-            if k == "--decisions" {
-                a.decisions = true;
-            } else {
-                a.independent = true;
-            }
+        if let Some(flag) = match k {
+            "--decisions" => Some(&mut a.decisions),
+            "--independent" => Some(&mut a.independent),
+            "--played" => Some(&mut a.played),
+            _ => None,
+        } {
+            *flag = true;
             i += 1;
             continue;
         }
@@ -106,6 +128,7 @@ fn parse_args() -> Args {
         let num = |s: &str| -> f64 { s.parse().unwrap_or_else(|_| usage(&format!("bad {k}: {s}"))) };
         match k {
             "--games" => a.games.push(v.into()),
+            "--strengths" => a.strengths = Some(v.into()),
             "--positions" => a.positions = num(&v) as usize,
             "--per-game" => a.per_game = num(&v) as usize,
             "--ref-nodes" => a.ref_nodes = num(&v) as u64,
@@ -116,7 +139,7 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    if a.games.is_empty() {
+    if a.games.is_empty() && a.strengths.is_none() {
         usage("--games is required");
     }
     a
@@ -266,8 +289,57 @@ fn decision_rows(file: &str, line: usize, text: &str, a: &Args) -> Vec<String> {
     rows
 }
 
+/// The rows of a game (`--played`): every decision the card policy or the set policy orders, with
+/// the player's answer.
+fn played_rows(file: &str, line: usize, text: &str) -> Vec<String> {
+    let Some((record, viewer)) = parse_game(text) else { return Vec::new() };
+    let mut rows = Vec::new();
+    replay(&record, viewer, |i, p, hint, duel| {
+        let (one, sets) = (card_policy_applies(p), set_policy_applies(p));
+        let Some((cards, &player)) = selection_cards(p).filter(|_| one || sets) else { return true };
+        let entry = &record.responses[i];
+        let Some(answer) = (if viewer { to_core_response(p, entry.player, &entry.response).ok() } else { Some(entry.response.clone()) }) else { return false };
+        let chosen = |r: &Response| -> Vec<i64> {
+            let mut c = r.indices.clone().or(r.index.map(|i| vec![i])).unwrap_or_default();
+            c.sort_unstable();
+            c
+        };
+        let mut rules = Heuristic::new(1, player);
+        rules.hint = hint;
+        let order = rules.card_order(cards);
+        let mut row = json!({"file": file, "line": line, "k": i, "type": p.name(), "player": player, "hint": hint, "order": order});
+        if one {
+            let [c] = chosen(&answer)[..] else { return true };
+            row["played"] = json!(c);
+        } else {
+            let mut sets: Vec<Vec<i64>> = root_candidates(p, &rules, None, &Tune::default()).iter().map(chosen).collect();
+            let played = chosen(&answer);
+            let at = sets.iter().position(|s| *s == played).unwrap_or_else(|| {
+                sets.push(played);
+                sets.len() - 1
+            });
+            if sets.len() < 2 {
+                return true;
+            }
+            row["sets"] = json!(sets);
+            row["played"] = json!(at);
+        }
+        let features: Vec<Vec<f32>> = card_features(duel, p, hint, &order).iter().map(|x| x.to_vec()).collect();
+        row["features"] = json!(features);
+        let eval = LearnedEval::from_env();
+        let strengths: Vec<Option<[f64; 3]>> = cards.iter().map(|c| eval.card_strength(c.code)).collect();
+        row["strengths"] = json!(strengths);
+        rows.push(row.to_string());
+        true
+    });
+    rows
+}
+
 /// The rows of a game: up to `per_game` of its selections at random.
 fn game_rows(file: &str, line: usize, text: &str, a: &Args) -> Vec<String> {
+    if a.played {
+        return played_rows(file, line, text);
+    }
     if a.decisions {
         return decision_rows(file, line, text, a);
     }
@@ -308,10 +380,75 @@ fn game_rows(file: &str, line: usize, text: &str, a: &Args) -> Vec<String> {
     rows
 }
 
+/// `--strengths`: ROWS's rows with "strengths", in ROWS's order (rows whose position differs left out).
+fn add_strengths(a: &Args, path: &std::path::Path) {
+    let rows: Vec<serde_json::Value> = std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| usage(&format!("{}: {e}", path.display()))))
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).expect("a row"))
+        .collect();
+    let mut by_game: std::collections::BTreeMap<(String, usize), Vec<usize>> = Default::default();
+    for (i, r) in rows.iter().enumerate() {
+        by_game.entry((r["file"].as_str().unwrap_or_default().to_string(), r["line"].as_u64().unwrap_or(0) as usize)).or_default().push(i);
+    }
+    let mut texts: std::collections::HashMap<(String, usize), String> = Default::default();
+    for f in by_game.keys().map(|(f, _)| f.clone()).collect::<std::collections::BTreeSet<_>>() {
+        let file = std::fs::File::open(&f).unwrap_or_else(|e| usage(&format!("{f}: {e}")));
+        for (i, l) in std::io::BufReader::new(file).lines().enumerate() {
+            if by_game.contains_key(&(f.clone(), i)) {
+                texts.insert((f.clone(), i), l.unwrap());
+            }
+        }
+    }
+    let games: Vec<_> = by_game.into_iter().collect();
+    let next = AtomicUsize::new(0);
+    let new: Mutex<Vec<Option<serde_json::Value>>> = Mutex::new(vec![None; rows.len()]);
+    let eval = LearnedEval::from_env();
+    std::thread::scope(|s| {
+        for _ in 0..a.jobs {
+            s.spawn(|| {
+                while let Some((key, idx)) = games.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some((record, viewer)) = texts.get(key).and_then(|t| parse_game(t)) else { continue };
+                    let k_of = |i: usize| rows[i]["k"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let last = idx.iter().map(|&i| k_of(i)).max().unwrap_or(0);
+                    let mut done = Vec::new();
+                    replay(&record, viewer, |k, p, _, duel| {
+                        for &i in idx.iter().filter(|&&i| k_of(i) == k) {
+                            let row = &rows[i];
+                            let Some((cards, _)) = selection_cards(p) else { continue };
+                            let order_key = if row.get("order").is_some() { "order" } else { "rules" };
+                            let order: Vec<usize> = row[order_key].as_array().map_or(Vec::new(), |o| o.iter().filter_map(|v| v.as_u64().map(|v| v as usize)).collect());
+                            let old = row["features"].as_array().map_or(&[][..], |v| v.as_slice());
+                            let features = card_features(duel, p, row["hint"].as_u64(), &order);
+                            let same = features.len() == old.len()
+                                && features.iter().zip(old).all(|(n, o)| o.as_array().is_some_and(|o| o.len() == n.len() && o.iter().zip(n).all(|(a, b)| a.as_f64().is_some_and(|a| (a - *b as f64).abs() < 1e-5))));
+                            if same {
+                                let mut r = row.clone();
+                                r["strengths"] = json!(cards.iter().map(|c| eval.card_strength(c.code)).collect::<Vec<_>>());
+                                done.push((i, r));
+                            }
+                        }
+                        k < last
+                    });
+                    let mut new = new.lock().unwrap();
+                    done.into_iter().for_each(|(i, r)| new[i] = Some(r));
+                }
+            });
+        }
+    });
+    let new = new.into_inner().unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&a.out).unwrap_or_else(|e| usage(&format!("{}: {e}", a.out.display()))));
+    let written = new.iter().flatten().map(|r| writeln!(out, "{r}").unwrap()).count();
+    eprintln!("bot-card-refs --strengths: {written} of {} rows written, {} left out (position differs)", rows.len(), rows.len() - written);
+}
+
 fn main() {
     bot::search::panic_messages_once();
     let a = parse_args();
     init(None).unwrap();
+    if let Some(path) = &a.strengths {
+        add_strengths(&a, path);
+        return;
+    }
     let mut games: Vec<(String, usize, String)> = Vec::new();
     for f in &a.games {
         let file = std::fs::File::open(f).unwrap_or_else(|e| usage(&format!("{}: {e}", f.display())));

@@ -3,8 +3,8 @@
 //! decides which cards the search tries (`Tune::card_width` of them) and which one the rules take
 //! at the horizon. Its features (`card_features`): the card's data and effects (types, ranges and
 //! categories, no card identity), where it is, its copies elsewhere, the rules' rank, the hint and
-//! a little of the position. Trained by scripts/train_card_policy.py on bot-card-refs' exact
-//! values of every card.
+//! a little of the position. Trained by scripts/train_policy_played.py on the search's answers in
+//! game records and bot-card-refs' exact values of every card.
 
 use ygo_core::constants::*;
 use ygo_core::duel::Duel;
@@ -162,24 +162,22 @@ pub fn card_features(d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize])
     out
 }
 
-/// The default policy (scripts/train_card_policy.py --hidden 16 --epochs 12 on
-/// runs/data/card_refs/r3_indep.jsonl: 60062 selections of the SPRT records since 2026-10-19,
-/// references at 2000 nodes, each card in a search of its own (--independent); 47333 with a
-/// spread). Held out (4739): the best card first 0.495 (rules 0.442; the policy of r1's shared
-/// references 0.477), in the first 3 0.854 (0.813; 0.840); regret of the best of the first 3 240
-/// LP (353; 275).
-const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_cp4_h16.json");
+/// The default policy (scripts/train_policy_played.py card --hidden 256 --ref-weight 0.25): the
+/// search's answers in 11.6M one-card selections of the OpenBench records (tests 1-42,
+/// `bot-card-refs --played`), and runs/data/card_refs/r3_indep.jsonl's references (every card
+/// searched at 2000 nodes). Held out, the references (4739): the best card first 0.534 (the rules
+/// 0.442; the earlier policy of the references alone 0.495), in the first 3 0.873 (0.813; 0.854);
+/// regret of the best of the first 3 201 LP (353; 240).
+const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256.json");
 
-/// The default set policy (`set_policy`): scripts/train_set_policy.py --hidden 16 on
-/// runs/data/set_refs/s2_indep.jsonl + s2_indep_sums.jsonl (60073 decisions of several cards and
-/// tributes and 8053 sums of the SPRT records since 2026-10-19, references at 2000 nodes, each
-/// candidate in a search of its own (--independent); 53904 with a spread). Held out, the best set
+/// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 256
+/// --ref-weight 4: the search's answers in 634k decisions of several cards and sums of the
+/// OpenBench records, and runs/data/set_refs/s2_indep.jsonl + s2_indep_sums.jsonl's references
+/// (every candidate searched at 2000 nodes; tributes too). Held out, the references: the best set
 /// first / in the first 3 / regret of the first and of the best of the first 3 (LP): several cards
-/// 0.552 / 0.877 / 755 / 153 (the rules' cards first: 0.327 / 0.827 / 1348 / 261; the policy of
-/// s1's shared references: 0.539 / 0.879 / 777 / 147), sums 0.596 / 0.957 / 775 / 62 (the rules:
-/// 0.391 / 0.937 / 1398 / 107; s1's: 0.590 / 0.948 / 770 / 93), tributes 0.666 / 0.962 / 675 / 69
-/// (the rules: 0.668 / 0.943 / 647 / 103: not used for them).
-const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_s2_h16.json");
+/// 0.550 / 0.893 / 742 / 137 (the earlier policy of the references alone: 0.552 / 0.877 / 755 /
+/// 153), sums 0.618 / 0.957 / 681 / 64 (0.596 / 0.957 / 775 / 62). Not used for tributes.
+const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1_h256.json");
 
 /// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1).
 /// A set policy's set of cards: its cards' scores, plus `size` per card and `finish` for none.
@@ -194,7 +192,13 @@ pub struct CardPolicy {
     size: f32,
     #[serde(default)]
     finish: f32,
+    /// (w1 by feature: feature j's weights at w1t[j * hidden..][..hidden], made at load)
+    #[serde(skip)]
+    w1t: Vec<f32>,
 }
+
+/// The most hidden units of a policy's network.
+const MAX_HIDDEN: usize = 512;
 
 /// Whether the set policy orders this selection's candidates (sets of cards: several cards, a
 /// sum; tributes not, see DEFAULT_SET_POLICY).
@@ -206,14 +210,14 @@ pub fn set_policy_applies(prompt: &Msg) -> bool {
 /// built-in DEFAULT_SET_POLICY otherwise.
 pub fn set_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_s2_h16.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_pl1_h256.json")).as_ref()
 }
 
 /// The card policy in use (read once): $BOT_CARD_POLICY's JSON file if set ("none": none, the
 /// rules' order), the built-in DEFAULT_POLICY otherwise.
 pub fn card_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_cp4_h16.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h256.json")).as_ref()
 }
 
 impl CardPolicy {
@@ -224,20 +228,25 @@ impl CardPolicy {
             Some(p) => (std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{var} {p}: {e}")), p),
             None => (default.to_string(), path.to_string()),
         };
-        let p: CardPolicy = serde_json::from_str(&text).unwrap_or_else(|e| panic!("card policy {path}: {e}"));
+        let mut p: CardPolicy = serde_json::from_str(&text).unwrap_or_else(|e| panic!("card policy {path}: {e}"));
         assert_eq!(p.features, CARD_FEATURES, "card policy {path}: features");
+        assert!(p.b1.len() <= MAX_HIDDEN && p.w1.len() == p.b1.len() && p.w2.len() == p.b1.len(), "card policy {path}: hidden units");
+        p.w1t = (0..CARD_FEATURES).flat_map(|j| p.w1.iter().map(move |w| w[j])).collect();
         Some(p)
     }
 
+    /// The card's score: the hidden layer summed by feature, the zero features skipped (most are).
     pub fn score(&self, x: &[f32; CARD_FEATURES]) -> f32 {
-        let mut s = self.b2;
-        for ((w, b), v) in self.w1.iter().zip(&self.b1).zip(&self.w2) {
-            let h = b + w.iter().zip(x).map(|(a, b)| a * b).sum::<f32>();
-            if h > 0.0 {
-                s += v * h;
+        let n = self.b1.len();
+        let mut h = [0f32; MAX_HIDDEN];
+        let h = &mut h[..n];
+        h.copy_from_slice(&self.b1);
+        for (j, &v) in x.iter().enumerate() {
+            if v != 0.0 {
+                h.iter_mut().zip(&self.w1t[j * n..][..n]).for_each(|(h, w)| *h += v * w);
             }
         }
-        s
+        self.b2 + h.iter().zip(&self.w2).map(|(h, v)| h.max(0.0) * v).sum::<f32>()
     }
 
     /// The cards' indices by score, the best first (ties: the rules' order `rules`).
