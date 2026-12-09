@@ -162,13 +162,14 @@ pub fn card_features(d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize])
     out
 }
 
-/// The default policy (scripts/train_policy_played.py card --hidden 256 --ref-weight 0.25): the
-/// search's answers in 11.6M one-card selections of the OpenBench records (tests 1-42,
-/// `bot-card-refs --played`), and runs/data/card_refs/r3_indep.jsonl's references (every card
-/// searched at 2000 nodes). Held out, the references (4739): the best card first 0.534 (the rules
-/// 0.442; the earlier policy of the references alone 0.495), in the first 3 0.873 (0.813; 0.854);
-/// regret of the best of the first 3 201 LP (353; 240).
-const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256.json");
+/// The default policy (scripts/train_policy_played.py card --hidden 256 --ref-weight 0.25
+/// --hint-scale: the score times a learned factor per select hint, 0.32 to 1.28): the search's
+/// answers in 11.6M one-card selections of the OpenBench records (tests 1-42, `bot-card-refs
+/// --played`), and runs/data/card_refs/r3_indep.jsonl's references (every card searched at 2000
+/// nodes). Held out, the references (4739): the best card first 0.543 (the rules 0.442; without the
+/// factors 0.534), in the first 3 0.877 (0.813; 0.873); regret of the best of the first 3 195 LP
+/// (353; 201).
+const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1s_h256.json");
 
 /// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 256
 /// --ref-weight 4: the search's answers in 634k decisions of several cards and sums of the
@@ -179,7 +180,8 @@ const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256.jso
 /// 153), sums 0.618 / 0.957 / 681 / 64 (0.596 / 0.957 / 775 / 62). Not used for tributes.
 const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1_h256.json");
 
-/// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1).
+/// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1),
+/// times the select hint's factor (`scales`, by the features' hint one-hot `HINT_FEATURES`; none: 1).
 /// A set policy's set of cards: its cards' scores, plus `size` per card and `finish` for none.
 #[derive(serde::Deserialize)]
 pub struct CardPolicy {
@@ -189,6 +191,8 @@ pub struct CardPolicy {
     w2: Vec<f32>,
     b2: f32,
     #[serde(default)]
+    scales: Vec<f32>,
+    #[serde(default)]
     size: f32,
     #[serde(default)]
     finish: f32,
@@ -196,6 +200,13 @@ pub struct CardPolicy {
     #[serde(skip)]
     w1t: Vec<f32>,
 }
+
+/// The features' select hint one-hot (`RULED`'s hints, another hint, none): the first of the
+/// selection's features (`card_features`' `shared`).
+const HINT_FEATURES: std::ops::Range<usize> = {
+    let start = CARD_FEATURES - (RULED.len() + 2 + 1 + PHASES.len() + 6);
+    start..start + RULED.len() + 2
+};
 
 /// The most hidden units of a policy's network.
 const MAX_HIDDEN: usize = 512;
@@ -217,7 +228,7 @@ pub fn set_policy() -> Option<&'static CardPolicy> {
 /// rules' order), the built-in DEFAULT_POLICY otherwise.
 pub fn card_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1s_h256.json")).as_ref()
 }
 
 impl CardPolicy {
@@ -231,11 +242,13 @@ impl CardPolicy {
         let mut p: CardPolicy = serde_json::from_str(&text).unwrap_or_else(|e| panic!("card policy {path}: {e}"));
         assert_eq!(p.features, CARD_FEATURES, "card policy {path}: features");
         assert!(p.b1.len() <= MAX_HIDDEN && p.w1.len() == p.b1.len() && p.w2.len() == p.b1.len(), "card policy {path}: hidden units");
+        assert!(p.scales.is_empty() || p.scales.len() == HINT_FEATURES.len(), "card policy {path}: scales");
         p.w1t = (0..CARD_FEATURES).flat_map(|j| p.w1.iter().map(move |w| w[j])).collect();
         Some(p)
     }
 
-    /// The card's score: the hidden layer summed by feature, the zero features skipped (most are).
+    /// The card's score: the hidden layer summed by feature, the zero features skipped (most are),
+    /// times its select hint's factor.
     pub fn score(&self, x: &[f32; CARD_FEATURES]) -> f32 {
         let n = self.b1.len();
         let mut h = [0f32; MAX_HIDDEN];
@@ -246,7 +259,11 @@ impl CardPolicy {
                 h.iter_mut().zip(&self.w1t[j * n..][..n]).for_each(|(h, w)| *h += v * w);
             }
         }
-        self.b2 + h.iter().zip(&self.w2).map(|(h, v)| h.max(0.0) * v).sum::<f32>()
+        let score = self.b2 + h.iter().zip(&self.w2).map(|(h, v)| h.max(0.0) * v).sum::<f32>();
+        match x[HINT_FEATURES].iter().position(|&v| v != 0.0) {
+            Some(hint) if !self.scales.is_empty() => score * self.scales[hint],
+            _ => score,
+        }
     }
 
     /// The cards' indices by score, the best first (ties: the rules' order `rules`).
