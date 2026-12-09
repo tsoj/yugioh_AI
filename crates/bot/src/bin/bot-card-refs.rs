@@ -32,16 +32,17 @@
 //! No search: every decision of the games that the card policy or the set policy orders, with the
 //! answer the game's player gave (in the records of bot games: the search's choice). A row:
 //! {"file", "line", "k", "type", "player", "hint", "order": the rules' order of the cards,
-//! "features": each card's `cardpolicy::card_features`, "played": the answer's index (a one-card
-//! selection: the card's; several cards, a sum: in "sets", each root candidate's cards, the
-//! answer's added if missing), "strengths": each card's in the default eval's card term
-//! (`LearnedEval::card_strength`, null without)}.
+//! "features": each card's `cardpolicy::card_features`, "position":
+//! `cardpolicy::position_features`, "played": the answer's index (a one-card selection: the card's;
+//! several cards, a sum: in "sets", each root candidate's cards, the answer's added if missing),
+//! "strengths": each card's in the default eval's card term (`LearnedEval::card_strength`, null
+//! without)}.
 //!
-//!   bot-card-refs OUT.jsonl --strengths ROWS.jsonl [--jobs N]
+//!   bot-card-refs OUT.jsonl --annotate ROWS.jsonl [--jobs N]
 //!
-//! ROWS's card selection rows (of this tool) with "strengths" added as above (each position
-//! replayed from its game); a row whose position differs (its features not this build's) is left
-//! out and counted.
+//! ROWS's card selection rows (of this tool) with "strengths" and "position" added as above (each
+//! position replayed from its game); a row whose position differs (its features not this build's)
+//! is left out and counted.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -58,7 +59,7 @@ use bot::heuristic::Heuristic;
 use ygo_arbiter::messages::Msg;
 use ygo_arbiter::observe::to_core_response;
 use ygo_arbiter::pyrandom::PyRandom;
-use bot::search::cardpolicy::{card_features, card_policy_applies, selection_cards, set_policy_applies};
+use bot::search::cardpolicy::{card_features, card_policy_applies, position_features, selection_cards, set_policy_applies};
 use ygo_arbiter::actions::Response;
 use ygo_arbiter::actions::available_places;
 use bot::search::movegen::{is_searched, root_candidates};
@@ -76,7 +77,7 @@ const REF_EXACT_NODES_FACTOR: u64 = 50;
 struct Args {
     out: PathBuf,
     games: Vec<PathBuf>,
-    strengths: Option<PathBuf>,
+    annotate: Option<PathBuf>,
     positions: usize,
     per_game: usize,
     ref_nodes: u64,
@@ -100,7 +101,7 @@ fn parse_args() -> Args {
     let mut a = Args {
         out: out.into(),
         games: vec![],
-        strengths: None,
+        annotate: None,
         positions: 20000,
         per_game: 2,
         ref_nodes: 2000,
@@ -128,7 +129,7 @@ fn parse_args() -> Args {
         let num = |s: &str| -> f64 { s.parse().unwrap_or_else(|_| usage(&format!("bad {k}: {s}"))) };
         match k {
             "--games" => a.games.push(v.into()),
-            "--strengths" => a.strengths = Some(v.into()),
+            "--annotate" => a.annotate = Some(v.into()),
             "--positions" => a.positions = num(&v) as usize,
             "--per-game" => a.per_game = num(&v) as usize,
             "--ref-nodes" => a.ref_nodes = num(&v) as u64,
@@ -139,7 +140,7 @@ fn parse_args() -> Args {
         }
         i += 2;
     }
-    if a.games.is_empty() && a.strengths.is_none() {
+    if a.games.is_empty() && a.annotate.is_none() {
         usage("--games is required");
     }
     a
@@ -274,6 +275,7 @@ fn decision_rows(file: &str, line: usize, text: &str, a: &Args) -> Vec<String> {
             row["hint"] = json!(hint);
             row["order"] = json!(order);
             row["features"] = json!(features);
+            row["position"] = json!(position_features(&duel, &prompt).to_vec());
             row["sets"] = json!(sets);
         }
         if let Msg::SelectPlace { player, flag, .. } | Msg::SelectDisfield { player, flag, .. } = &prompt {
@@ -326,6 +328,7 @@ fn played_rows(file: &str, line: usize, text: &str) -> Vec<String> {
         }
         let features: Vec<Vec<f32>> = card_features(duel, p, hint, &order).iter().map(|x| x.to_vec()).collect();
         row["features"] = json!(features);
+        row["position"] = json!(position_features(duel, p).to_vec());
         let eval = LearnedEval::from_env();
         let strengths: Vec<Option<[f64; 3]>> = cards.iter().map(|c| eval.card_strength(c.code)).collect();
         row["strengths"] = json!(strengths);
@@ -373,15 +376,16 @@ fn game_rows(file: &str, line: usize, text: &str, a: &Args) -> Vec<String> {
         let Some(values) = exact_values(&duel, &prompt, &moves, hint, a.ref_nodes, depth, a.independent) else { continue };
         let features: Vec<Vec<f32>> = card_features(&duel, &prompt, hint, &rules).iter().map(|x| x.to_vec()).collect();
         rows.push(
-            json!({"file": file, "line": line, "k": k, "hint": hint, "player": player, "values": values, "rules": rules, "depth": depth, "features": features})
+            json!({"file": file, "line": line, "k": k, "hint": hint, "player": player, "values": values, "rules": rules, "depth": depth, "features": features, "position": position_features(&duel, &prompt).to_vec()})
                 .to_string(),
         );
     }
     rows
 }
 
-/// `--strengths`: ROWS's rows with "strengths", in ROWS's order (rows whose position differs left out).
-fn add_strengths(a: &Args, path: &std::path::Path) {
+/// `--annotate`: ROWS's rows with "strengths" and "position", in ROWS's order (rows whose position
+/// differs left out).
+fn annotate(a: &Args, path: &std::path::Path) {
     let rows: Vec<serde_json::Value> = std::io::BufReader::new(std::fs::File::open(path).unwrap_or_else(|e| usage(&format!("{}: {e}", path.display()))))
         .lines()
         .map(|l| serde_json::from_str(&l.unwrap()).expect("a row"))
@@ -424,6 +428,7 @@ fn add_strengths(a: &Args, path: &std::path::Path) {
                             if same {
                                 let mut r = row.clone();
                                 r["strengths"] = json!(cards.iter().map(|c| eval.card_strength(c.code)).collect::<Vec<_>>());
+                                r["position"] = json!(position_features(duel, p).to_vec());
                                 done.push((i, r));
                             }
                         }
@@ -438,15 +443,15 @@ fn add_strengths(a: &Args, path: &std::path::Path) {
     let new = new.into_inner().unwrap();
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a.out).unwrap_or_else(|e| usage(&format!("{}: {e}", a.out.display()))));
     let written = new.iter().flatten().map(|r| writeln!(out, "{r}").unwrap()).count();
-    eprintln!("bot-card-refs --strengths: {written} of {} rows written, {} left out (position differs)", rows.len(), rows.len() - written);
+    eprintln!("bot-card-refs --annotate: {written} of {} rows written, {} left out (position differs)", rows.len(), rows.len() - written);
 }
 
 fn main() {
     bot::search::panic_messages_once();
     let a = parse_args();
     init(None).unwrap();
-    if let Some(path) = &a.strengths {
-        add_strengths(&a, path);
+    if let Some(path) = &a.annotate {
+        annotate(&a, path);
         return;
     }
     let mut games: Vec<(String, usize, String)> = Vec::new();

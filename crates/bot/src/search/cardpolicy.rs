@@ -9,6 +9,7 @@
 use ygo_core::constants::*;
 use ygo_core::duel::Duel;
 
+use super::evaluate::mover_features4;
 use crate::heuristic::RULED;
 use ygo_arbiter::messages::Msg;
 
@@ -24,6 +25,11 @@ pub(super) const PHASES: [u32; 5] = [PHASE_DRAW | PHASE_STANDBY, PHASE_MAIN1, PH
 /// (the effects one activates, whose categories count)
 const ACTION_TYPES: u32 = EFFECT_TYPE_ACTIVATE | EFFECT_TYPE_IGNITION | EFFECT_TYPE_QUICK_O | EFFECT_TYPE_QUICK_F | EFFECT_TYPE_TRIGGER_O | EFFECT_TYPE_TRIGGER_F | EFFECT_TYPE_FLIP;
 const CATEGORIES: usize = 33;
+
+/// The number of the position's features (`position_features`).
+pub const POSITION_FEATURES: usize = 122;
+/// (the position's features' largest size: ATK multiplied without end gave values beyond f16)
+const POSITION_CLAMP: f32 = 100.0;
 
 /// The number of features of a card.
 pub const CARD_FEATURES: usize = TYPES.len() + 7 + 5 + LOCATIONS.len() + 2 + 1 + 2 * RANGES.len() + 7 + CATEGORIES + 4 + 2 + RULED.len() + 2 + 1 + PHASES.len() + 6;
@@ -41,6 +47,18 @@ pub fn selection_cards(prompt: &Msg) -> Option<(&[ygo_arbiter::messages::Card], 
 /// Whether the card policy orders this selection.
 pub fn card_policy_applies(prompt: &Msg) -> bool {
     matches!(prompt, Msg::SelectCard { min: 1, max: 1, cards, .. } if cards.len() >= 2)
+}
+
+/// The position's features for the policies (the same for every card of the selection `prompt`):
+/// the `mover4` evaluation's (`evaluate::mover_features4`, the selecting player the mover; the
+/// opponent's hidden cards left out), within +-POSITION_CLAMP.
+pub fn position_features(d: &Duel, prompt: &Msg) -> [f32; POSITION_FEATURES] {
+    let mut out = [0f32; POSITION_FEATURES];
+    let Some((_, &player)) = selection_cards(prompt) else { return out };
+    let f = mover_features4(&mut d.clone(), player as u32, Some(prompt));
+    assert_eq!(f.len(), POSITION_FEATURES, "the mover4 features");
+    out.iter_mut().zip(f).for_each(|(o, v)| *o = (v as f32).clamp(-POSITION_CLAMP, POSITION_CLAMP));
+    out
 }
 
 /// The features of each card of the selection `prompt` (`card_policy_applies`; also of several cards, one at
@@ -179,15 +197,24 @@ const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1hh_h256.j
 /// 0.621 / 0.954 / 710 / 69 (0.618 / 0.957 / 681 / 64). Not used for tributes.
 const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1hh_h256.json");
 
-/// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1).
+/// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1;
+/// with "w1b", "b1b" a second hidden layer: w2 . relu(W1b relu(W1 x + b1) + b1b) + b2).
 /// The output layer w2, b2 by the select hint: "heads" and "hint_heads" (per hint, by the features'
 /// hint one-hot `HINT_FEATURES`, its head), or one for all ("w2", "b2").
 /// A set policy's set of cards: its cards' scores, plus `size` per card and `finish` for none.
 #[derive(serde::Deserialize)]
 pub struct CardPolicy {
     features: usize,
+    /// (the position's features after the card's in W1's columns: POSITION_FEATURES, or 0 for none)
+    #[serde(default)]
+    position: usize,
     w1: Vec<Vec<f32>>,
     b1: Vec<f32>,
+    /// (a second hidden layer: relu(W1b h + b1b), none if empty)
+    #[serde(default)]
+    w1b: Vec<Vec<f32>>,
+    #[serde(default)]
+    b1b: Vec<f32>,
     #[serde(flatten)]
     head: Option<Head>,
     #[serde(default)]
@@ -217,8 +244,9 @@ const HINT_FEATURES: std::ops::Range<usize> = {
     start..start + RULED.len() + 2
 };
 
-/// The most hidden units of a policy's network.
+/// The most hidden units of a policy's network (its first hidden layer, its second).
 const MAX_HIDDEN: usize = 512;
+const MAX_HIDDEN2: usize = 128;
 
 /// Whether the set policy orders this selection's candidates (sets of cards: several cards, a
 /// sum; tributes not, see DEFAULT_SET_POLICY).
@@ -250,36 +278,70 @@ impl CardPolicy {
         };
         let mut p: CardPolicy = serde_json::from_str(&text).unwrap_or_else(|e| panic!("card policy {path}: {e}"));
         assert_eq!(p.features, CARD_FEATURES, "card policy {path}: features");
+        assert!([0, POSITION_FEATURES].contains(&p.position), "card policy {path}: position features");
         p.heads.extend(p.head.take());
         if p.hint_heads.is_empty() {
             p.hint_heads = vec![0; HINT_FEATURES.len()];
         }
         assert!(p.hint_heads.len() == HINT_FEATURES.len() && p.hint_heads.iter().all(|&h| h < p.heads.len()), "card policy {path}: hint heads");
-        assert!(p.b1.len() <= MAX_HIDDEN && p.w1.len() == p.b1.len() && p.heads.iter().all(|h| h.w2.len() == p.b1.len()), "card policy {path}: hidden units");
-        p.w1t = (0..CARD_FEATURES).flat_map(|j| p.w1.iter().map(move |w| w[j])).collect();
+        let inputs = CARD_FEATURES + p.position;
+        assert!(p.w1.iter().all(|w| w.len() == inputs), "card policy {path}: W1's columns");
+        assert!(p.b1.len() <= MAX_HIDDEN && p.w1.len() == p.b1.len(), "card policy {path}: hidden units");
+        assert!(p.b1b.len() <= MAX_HIDDEN2 && p.w1b.len() == p.b1b.len() && p.w1b.iter().all(|w| w.len() == p.b1.len()), "card policy {path}: second hidden layer");
+        let last = if p.b1b.is_empty() { p.b1.len() } else { p.b1b.len() };
+        assert!(p.heads.iter().all(|h| h.w2.len() == last), "card policy {path}: output layer");
+        p.w1t = (0..inputs).flat_map(|j| p.w1.iter().map(move |w| w[j])).collect();
         Some(p)
     }
 
-    /// The card's score: the hidden layer summed by feature, the zero features skipped (most are),
-    /// then its select hint's output layer.
-    pub fn score(&self, x: &[f32; CARD_FEATURES]) -> f32 {
-        let n = self.b1.len();
-        let mut h = [0f32; MAX_HIDDEN];
-        let h = &mut h[..n];
-        h.copy_from_slice(&self.b1);
+    /// Adds the features `x` (from input `at` on) times their W1 columns to the hidden layer `h`,
+    /// the zero features skipped (most are).
+    fn add_inputs(&self, h: &mut [f32], at: usize, x: &[f32]) {
+        let n = h.len();
         for (j, &v) in x.iter().enumerate() {
             if v != 0.0 {
-                h.iter_mut().zip(&self.w1t[j * n..][..n]).for_each(|(h, w)| *h += v * w);
+                h.iter_mut().zip(&self.w1t[(at + j) * n..][..n]).for_each(|(h, w)| *h += v * w);
             }
         }
+    }
+
+    /// Each card's score (`card_features`): the hidden layer, the position's part once for all
+    /// cards (`position_features`, if the policy has them), then its select hint's output layer.
+    fn scores(&self, d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize]) -> Vec<f32> {
+        let n = self.b1.len();
+        let mut base = [0f32; MAX_HIDDEN];
+        let base = &mut base[..n];
+        base.copy_from_slice(&self.b1);
+        if self.position > 0 {
+            self.add_inputs(base, CARD_FEATURES, &position_features(d, prompt));
+        }
+        card_features(d, prompt, hint, rules).iter().map(|x| self.score(base, x)).collect()
+    }
+
+    /// The card's score from the hidden layer `base` (the bias and the position's part).
+    fn score(&self, base: &[f32], x: &[f32; CARD_FEATURES]) -> f32 {
+        let mut h = [0f32; MAX_HIDDEN];
+        let h = &mut h[..base.len()];
+        h.copy_from_slice(base);
+        self.add_inputs(h, 0, x);
+        h.iter_mut().for_each(|v| *v = v.max(0.0));
+        let mut h2 = [0f32; MAX_HIDDEN2];
+        let h = match self.w1b.as_slice() {
+            [] => &h[..],
+            w1b => {
+                let h2 = &mut h2[..w1b.len()];
+                h2.iter_mut().zip(w1b.iter().zip(&self.b1b)).for_each(|(o, (w, b))| *o = (b + w.iter().zip(&*h).map(|(w, h)| w * h).sum::<f32>()).max(0.0));
+                &h2[..]
+            }
+        };
         let hint = x[HINT_FEATURES].iter().position(|&v| v != 0.0).unwrap_or(HINT_FEATURES.len() - 1);
         let head = &self.heads[self.hint_heads[hint]];
-        head.b2 + h.iter().zip(&head.w2).map(|(h, v)| h.max(0.0) * v).sum::<f32>()
+        head.b2 + h.iter().zip(&head.w2).map(|(h, v)| h * v).sum::<f32>()
     }
 
     /// The cards' indices by score, the best first (ties: the rules' order `rules`).
     pub fn order(&self, d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize]) -> Vec<usize> {
-        let scores: Vec<f32> = card_features(d, prompt, hint, rules).iter().map(|x| self.score(x)).collect();
+        let scores = self.scores(d, prompt, hint, rules);
         let mut order = rules.to_vec();
         order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         order
@@ -288,7 +350,7 @@ impl CardPolicy {
     /// The indices of `sets` (responses choosing cards of the selection `prompt`, `set_policy_applies`) by
     /// score, the best first (ties: as given).
     pub fn order_sets(&self, d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize], sets: &[ygo_arbiter::actions::Response]) -> Vec<usize> {
-        let scores: Vec<f32> = card_features(d, prompt, hint, rules).iter().map(|x| self.score(x)).collect();
+        let scores = self.scores(d, prompt, hint, rules);
         let set_score: Vec<f32> = sets
             .iter()
             .map(|r| {

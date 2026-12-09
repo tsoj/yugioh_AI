@@ -3,6 +3,7 @@
   x          [C, F] float16   every row's cards' features (`cardpolicy::card_features`), row by row
   strength   [C, 4] float16   each card's strengths in the eval's card term (hand, GY, field; LP) and
                               whether its code has them
+  pos        [R, P] float16   each row's position features (`cardpolicy::position_features`), if the rows have them
   rank       [C] int16        each card's rank in the rules' order
   row_start  [R + 1] int64    row r's cards: x[row_start[r]:row_start[r + 1]]
   kind       [R] int8         0 a one-card selection, 1 several cards, 2 a sum
@@ -26,7 +27,7 @@ KINDS = {"SELECT_CARD": 1, "SELECT_SUM": 2}
 
 def main():
     rows_path, out, source = sys.argv[1:4]
-    xs, strengths, ranks = [], [], []
+    xs, strengths, ranks, positions = [], [], [], []
     row_start, kind, played, game = [0], [], [], []
     set_start, set_ptr, set_cards = [0], [0], []
     with open(rows_path) as f:
@@ -40,6 +41,8 @@ def main():
                 if v is not None:
                     s[i] = (*v, 1.0)
             strengths.append(s.astype(np.float16))
+            if "position" in r:
+                positions.append(np.array(r["position"], dtype=np.float16))
             rank = np.empty(n, dtype=np.int16)
             rank[np.array(r["order"])] = np.arange(n)
             ranks.append(rank)
@@ -52,8 +55,10 @@ def main():
                 set_cards.extend(cards)
                 set_ptr.append(set_ptr[-1] + len(cards))
             set_start.append(len(set_ptr) - 1)
+    assert not positions or len(positions) == len(kind), "position features in some rows only"
     np.savez(
         out,
+        **({"pos": np.stack(positions)} if positions else {}),
         x=np.concatenate(xs),
         strength=np.concatenate(strengths),
         rank=np.concatenate(ranks),
