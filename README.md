@@ -134,12 +134,12 @@ The bot's models are in `crates/bot/models/` and compiled in. To make them again
   Then `scripts/train_eval_mover.py --dims 64 --held 400 --drop-onesided --lam 0.5 --cards
   CARDS.npz --effects EFFECTS.npz --card-out --card-free --card-wd 0.0001 --value-filter forward
   --value-decay 0.97` (the search value's target: a mean of the game's later search values).
-- The card policy `card_policy_pl1_h256.json` and the set policy `set_policy_pl1_h256.json`: the
+- The card policy `card_policy_pl1hh_h256.json` and the set policy `set_policy_pl1hh_h256.json`: the
   search's answers in the OpenBench records (`bot-card-refs --played` →
   `scripts/policy_played_to_npz.py` per record file, `runs/data/pol1/run.sh`; then
   `scripts/train_policy_played.py --merge`) and the references (`bot-card-refs --independent`,
   with `--decisions` for the set policy) → `scripts/train_policy_played.py card --hidden 256
-  --ref-weight 0.25` / `set --hidden 256 --ref-weight 4 --epochs 10`.
+  --ref-weight 0.25 --heads hints` / `set --hidden 256 --ref-weight 4 --epochs 10 --heads hints`.
 - The deck models: `human_decks/README.md`.
 - The SPRT opening book `books/match2.jsonl.zst`: `scripts/book/README.md`.
 

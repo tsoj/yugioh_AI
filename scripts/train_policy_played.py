@@ -6,7 +6,7 @@ scripts/train_card_policy.py / train_set_policy.py).
 Loss: the cross-entropy of the candidates' softmax against the search's answer (one-hot: the
 answers of many positions give the distribution), plus --ref-weight times the cross-entropy against
 softmax(value / T) of the references (each step a batch of each). The net: score = w2 . relu(W1 x +
-b1) + b2 per card, a set's score its cards' sum plus `size` per card and `finish` for none.
+b1) + b2 per card (--heads: w2, b2 of the select hint's group, HINT_GROUPS, or of the hint), a set's score its cards' sum plus `size` per card and `finish` for none.
 
 Held out: the played data's games with crc % HELD == 0, the references' as the older trainers
 (crc32 of "file:line" % 10). Reported for the net, the rules' order and --compare models: the
@@ -28,6 +28,19 @@ import numpy as np
 import torch
 
 FEATURES = 137
+# (the features' select hint one-hot: `heuristic::RULED`'s hints, another hint, none)
+HINT0, HINTS = 97, 28
+RULED = ("RELEASE DISCARD DESTROY REMOVE TOGRAVE RTOHAND ATOHAND TODECK SUMMON SPSUMMON FMATERIAL SMATERIAL XMATERIAL FACEUP FACEDOWN "
+         "EQUIP REMOVEXYZ CONTROL TOFIELD POSCHANGE TRIBUTE DEATTACHFROM LMATERIAL ATTACKTARGET TARGET NEGATE").split() + ["other", "none"]
+# (--heads groups: hints of a like effect, e.g. a gain (the best card) or a cost (the worst own card))
+HINT_GROUPS = {
+    "gain": "ATOHAND SUMMON SPSUMMON TOFIELD FACEUP EQUIP",
+    "cost": "RELEASE TRIBUTE DISCARD FMATERIAL SMATERIAL XMATERIAL LMATERIAL REMOVEXYZ DEATTACHFROM",
+    "removal": "DESTROY RTOHAND TODECK CONTROL NEGATE POSCHANGE FACEDOWN",
+    "grave_banish": "TOGRAVE REMOVE",
+    "attack": "ATTACKTARGET",
+    "other": "TARGET other none",
+}
 STRENGTH_SCALE = 1000.0
 ARRAYS = ("x", "strength", "rank", "row_start", "kind", "played", "game", "set_start", "set_ptr", "set_cards")
 
@@ -159,16 +172,39 @@ def ref_batch(rows):
     return out
 
 
+def hint_index(x):
+    """Per card the select hint's index among HINTS (the features' hint one-hot)."""
+    return x[:, HINT0 : HINT0 + HINTS].argmax(1)
+
+
+def hint_heads(mode):
+    """Per hint (RULED's order) its head: one for all (none), per HINT_GROUPS (groups), per hint (hints)."""
+    if mode == "hints":
+        return list(range(HINTS))
+    if mode == "groups":
+        group = {h: i for i, hints in enumerate(HINT_GROUPS.values()) for h in hints.split()}
+        assert sorted(group) == sorted(RULED), "HINT_GROUPS: every hint in one group"
+        return [group[h] for h in RULED]
+    return [0] * HINTS
+
+
 class Net(torch.nn.Module):
-    def __init__(self, k, hidden):
+    """The net on standardized features: a hidden layer, then the output layer of the select hint's
+    head (`heads`: per hint its head)."""
+
+    def __init__(self, k, hidden, mu, sd, heads):
         super().__init__()
+        self.register_buffer("mu", mu)
+        self.register_buffer("sd", sd)
+        self.register_buffer("heads", torch.as_tensor(heads, dtype=torch.long))
         self.l1 = torch.nn.Linear(k, hidden)
-        self.l2 = torch.nn.Linear(hidden, 1)
+        self.l2 = torch.nn.Linear(hidden, max(heads) + 1)
         self.size = torch.nn.Parameter(torch.zeros(()))
         self.finish = torch.nn.Parameter(torch.zeros(()))
 
     def cards(self, x):
-        return self.l2(torch.relu(self.l1(x))).squeeze(-1)
+        out = self.l2(torch.relu(self.l1((x - self.mu) / self.sd)))
+        return out.gather(1, self.heads[hint_index(x)].unsqueeze(1)).squeeze(1)
 
 
 def tensors(b, dev):
@@ -214,16 +250,26 @@ def ranks_of(s, row, n, target_idx=None, v=None):
     return out
 
 
-def scorer_of(name, net, mu, sd, models):
+def scorer_of(name, net, models):
     """A scoring function of cards' features: the net, the rules' order or a model file."""
     if name == "net":
-        return lambda b: net.cards((b["x"] - mu) / sd), net.size, net.finish
+        return lambda b: net.cards(b["x"]), net.size, net.finish
     if name == "rules":
         return lambda b: -b["rank"].float(), 0.0, 0.0
     m = models[name]
-    w1, b1, w2 = (torch.tensor(m[k], dtype=torch.float32, device=mu.device) for k in ("w1", "b1", "w2"))
+    dev = net.mu.device
+    w1, b1 = (torch.tensor(m[k], dtype=torch.float32, device=dev) for k in ("w1", "b1"))
+    w2 = torch.tensor([h["w2"] for h in m.get("heads", [m])], device=dev)
+    b2 = torch.tensor([h["b2"] for h in m.get("heads", [m])], device=dev)
+    heads = torch.tensor(m.get("hint_heads", [0] * HINTS), device=dev)
     k = w1.shape[1]
-    return lambda b: torch.relu(b["x"][:, :k] @ w1.T + b1) @ w2 + m["b2"], m.get("size", 0.0), m.get("finish", 0.0)
+
+    def score(b):
+        x = b["x"][:, :k]
+        out = torch.relu(x @ w1.T + b1) @ w2.T + b2
+        return out.gather(1, heads[hint_index(x)].unsqueeze(1)).squeeze(1)
+
+    return score, m.get("size", 0.0), m.get("finish", 0.0)
 
 
 def main():
@@ -236,6 +282,7 @@ def main():
     ap.add_argument("--ref-weight", type=float, default=1.0)
     ap.add_argument("--ref-batch", type=int, default=256)
     ap.add_argument("--hidden", type=int, default=16)
+    ap.add_argument("--heads", choices=["none", "groups", "hints"], default="none", help="an output layer per select hint group (HINT_GROUPS) or per hint")
     ap.add_argument("--strength", action="store_true", help="each card's eval card-term strengths as 4 more features")
     ap.add_argument("--temp", type=float, default=500.0)
     ap.add_argument("--clamp", type=float, default=4000.0)
@@ -282,12 +329,13 @@ def main():
         with open(p) as f:
             models[os.path.basename(p)] = json.load(f)
 
-    net = Net(k, a.hidden).to(dev)
+    heads = hint_heads(a.heads)
+    net = Net(k, a.hidden, mu, sd, heads).to(dev)
 
     def report(names):
         with torch.no_grad():
             for name in names:
-                score, size, finish = scorer_of(name, net, mu, sd, models)
+                score, size, finish = scorer_of(name, net, models)
                 parts = []
                 if held_batches:
                     hit1 = hit3 = n = 0
@@ -319,13 +367,13 @@ def main():
                 perm, at = rng.permutation(played.train), 0
             b = tensors(played.batch(perm[at : at + a.batch]), dev)
             at += a.batch
-            s, row = candidate_scores(net.cards((b["x"] - mu) / sd), b, net.size, net.finish)
+            s, row = candidate_scores(net.cards(b["x"]), b, net.size, net.finish)
             lp = -log_softmax_rows(s, row, b["n"])[b["answer"]].mean()
             loss = loss + lp
             loss_sum += lp.item()
         if ref_train and a.ref_weight > 0:
             rb = tensors(ref_batch([ref_train[i] for i in rng.integers(0, len(ref_train), a.ref_batch)]), dev)
-            s, row = candidate_scores(net.cards((rb["x"] - mu) / sd), rb, net.size, net.finish)
+            s, row = candidate_scores(net.cards(rb["x"]), rb, net.size, net.finish)
             v = rb["v"] - torch.full((rb["n"],), -1e30, device=dev).scatter_reduce(0, rb["v_row"], rb["v"], "amax")[rb["v_row"]]
             target = softmax_target(v, row, rb["n"], a.temp)
             lr_ = -(target * log_softmax_rows(s, row, rb["n"])).sum() / rb["n"]
@@ -347,11 +395,14 @@ def main():
         "features": k,
         "w1": w.tolist(),
         "b1": b1.tolist(),
-        "w2": net.l2.weight.detach().cpu()[0].tolist(),
-        "b2": net.l2.bias.detach().cpu().item(),
         "trained_on": {"played": a.data, "refs": a.refs},
         "args": vars(a),
     }
+    w2, b2 = net.l2.weight.detach().cpu().tolist(), net.l2.bias.detach().cpu().tolist()
+    if len(b2) == 1:
+        model.update(w2=w2[0], b2=b2[0])
+    else:
+        model.update(heads=[{"w2": w, "b2": b} for w, b in zip(w2, b2)], hint_heads=heads)
     if a.policy == "set":
         model.update(size=net.size.item(), finish=net.finish.item())
     with open(a.out, "w") as f:
