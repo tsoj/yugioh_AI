@@ -180,22 +180,22 @@ pub fn card_features(d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize])
     out
 }
 
-/// The default policy (scripts/train_policy_played.py card --hidden 256 --ref-weight 0.25 --heads
-/// hints: an output layer per select hint): the search's answers in 11.6M one-card selections of
-/// the OpenBench records (tests 1-42, `bot-card-refs --played`), and
-/// runs/data/card_refs/r3_indep.jsonl's references (every card searched at 2000 nodes). Held out,
-/// the references (4739): the best card first 0.540 (the rules 0.442; one output layer 0.534), in
-/// the first 3 0.877 (0.813; 0.873); regret of the best of the first 3 196 LP (353; 201).
-const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1hh_h256.json");
+/// The default policy (scripts/train_policy_played.py card --hidden 256 --hidden2 64 --ref-weight
+/// 0.25 --epochs 6: two hidden layers): the search's answers in 11.6M one-card selections of the
+/// OpenBench records (tests 1-42, `bot-card-refs --played`), and runs/data/card_refs/r3_indep.jsonl's
+/// references (every card searched at 2000 nodes). Held out, the references (4739): the best card
+/// first 0.547 (the rules 0.442; one hidden layer of 256 0.534), in the first 3 0.887 (0.813;
+/// 0.873); regret of the best of the first 3 180 LP (353; 201).
+const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256x64.json");
 
 /// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 256
-/// --ref-weight 4 --heads hints: the search's answers in 634k decisions of several cards and sums
-/// of the OpenBench records, and runs/data/set_refs/s2_indep.jsonl + s2_indep_sums.jsonl's
-/// references (every candidate searched at 2000 nodes; tributes too). Held out, the references: the
-/// best set first / in the first 3 / regret of the first and of the best of the first 3 (LP):
-/// several cards 0.554 / 0.894 / 740 / 128 (one output layer: 0.550 / 0.893 / 742 / 137), sums
-/// 0.621 / 0.954 / 710 / 69 (0.618 / 0.957 / 681 / 64). Not used for tributes.
-const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1hh_h256.json");
+/// --ref-weight 4: the search's answers in 634k decisions of several cards and sums of the
+/// OpenBench records, and runs/data/set_refs/s2_indep.jsonl + s2_indep_sums.jsonl's references
+/// (every candidate searched at 2000 nodes; tributes too). Held out, the references: the best set
+/// first / in the first 3 / regret of the first and of the best of the first 3 (LP): several cards
+/// 0.550 / 0.893 / 742 / 137 (the earlier policy of the references alone: 0.552 / 0.877 / 755 /
+/// 153), sums 0.618 / 0.957 / 681 / 64 (0.596 / 0.957 / 775 / 62). Not used for tributes.
+const DEFAULT_SET_POLICY: &str = include_str!("../../models/set_policy_pl1_h256.json");
 
 /// The network: score = w2 . relu(W1 x + b1) + b2 (the features' standardization folded into W1, b1;
 /// with "w1b", "b1b" a second hidden layer: w2 . relu(W1b relu(W1 x + b1) + b1b) + b2).
@@ -258,14 +258,14 @@ pub fn set_policy_applies(prompt: &Msg) -> bool {
 /// built-in DEFAULT_SET_POLICY otherwise.
 pub fn set_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_pl1hh_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_SET_POLICY", DEFAULT_SET_POLICY, "models/set_policy_pl1_h256.json")).as_ref()
 }
 
 /// The card policy in use (read once): $BOT_CARD_POLICY's JSON file if set ("none": none, the
 /// rules' order), the built-in DEFAULT_POLICY otherwise.
 pub fn card_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1hh_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h256x64.json")).as_ref()
 }
 
 impl CardPolicy {
