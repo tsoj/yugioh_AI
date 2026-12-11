@@ -6,7 +6,7 @@ scripts/train_card_policy.py / train_set_policy.py).
 Loss: the cross-entropy of the candidates' softmax against the search's answer (one-hot: the
 answers of many positions give the distribution), plus --ref-weight times the cross-entropy against
 softmax(value / T) of the references (each step a batch of each). The net: score = w2 . relu(W1 x +
-b1) + b2 per card, a set's score its cards' sum plus `size` per card and `finish` for none.
+b1) + b2 per card (--heads: w2, b2 of the select hint's group, HINT_GROUPS, or of the hint), a set's score its cards' sum plus `size` per card and `finish` for none.
 
 Held out: the played data's games with crc % HELD == 0, the references' as the older trainers
 (crc32 of "file:line" % 10). Reported for the net, the rules' order and --compare models: the
@@ -28,27 +28,46 @@ import numpy as np
 import torch
 
 FEATURES = 137
+# (the features' select hint one-hot: `heuristic::RULED`'s hints, another hint, none)
+HINT0, HINTS = 97, 28
+RULED = ("RELEASE DISCARD DESTROY REMOVE TOGRAVE RTOHAND ATOHAND TODECK SUMMON SPSUMMON FMATERIAL SMATERIAL XMATERIAL FACEUP FACEDOWN "
+         "EQUIP REMOVEXYZ CONTROL TOFIELD POSCHANGE TRIBUTE DEATTACHFROM LMATERIAL ATTACKTARGET TARGET NEGATE").split() + ["other", "none"]
+# (--heads groups: hints of a like effect, e.g. a gain (the best card) or a cost (the worst own card))
+HINT_GROUPS = {
+    "gain": "ATOHAND SUMMON SPSUMMON TOFIELD FACEUP EQUIP",
+    "cost": "RELEASE TRIBUTE DISCARD FMATERIAL SMATERIAL XMATERIAL LMATERIAL REMOVEXYZ DEATTACHFROM",
+    "removal": "DESTROY RTOHAND TODECK CONTROL NEGATE POSCHANGE FACEDOWN",
+    "grave_banish": "TOGRAVE REMOVE",
+    "attack": "ATTACKTARGET",
+    "other": "TARGET other none",
+}
+POSITION_FEATURES = 122
+POSITION_CLAMP = 100.0  # (as the bot's: `cardpolicy::POSITION_CLAMP`)
 STRENGTH_SCALE = 1000.0
 ARRAYS = ("x", "strength", "rank", "row_start", "kind", "played", "game", "set_start", "set_ptr", "set_cards")
+# (the position's features per row, `cardpolicy::position_features`: in shards of rows that have them)
+POSITION = "pos"
 
 
 def merge(out, shards):
     """The shards as one directory of .npy files (offsets rebased), x memory-mapped."""
     os.makedirs(out, exist_ok=True)
+    with np.load(shards[0]) as d:
+        arrays = ARRAYS + ((POSITION,) if POSITION in d else ())
     sizes = []
     for s in shards:
         with np.load(s) as d:
-            sizes.append({k: d[k].shape[0] for k in ARRAYS})
-    total = {k: sum(z[k] for z in sizes) - (len(shards) - 1 if k in ("row_start", "set_start", "set_ptr") else 0) for k in ARRAYS}
+            sizes.append({k: d[k].shape[0] for k in arrays})
+    total = {k: sum(z[k] for z in sizes) - (len(shards) - 1 if k in ("row_start", "set_start", "set_ptr") else 0) for k in arrays}
     with np.load(shards[0]) as d:
-        dtypes = {k: (d[k].dtype, d[k].shape[1:]) for k in ARRAYS}
-    outs = {k: np.lib.format.open_memmap(f"{out}/{k}.npy", mode="w+", dtype=dtypes[k][0], shape=(total[k], *dtypes[k][1])) for k in ARRAYS}
-    at = {k: 0 for k in ARRAYS}
+        dtypes = {k: (d[k].dtype, d[k].shape[1:]) for k in arrays}
+    outs = {k: np.lib.format.open_memmap(f"{out}/{k}.npy", mode="w+", dtype=dtypes[k][0], shape=(total[k], *dtypes[k][1])) for k in arrays}
+    at = {k: 0 for k in arrays}
     base = {"row_start": 0, "set_start": 0, "set_ptr": 0}
     of = {"row_start": "x", "set_start": "set_ptr", "set_ptr": "set_cards"}
     for i, s in enumerate(shards):
         with np.load(s) as d:
-            for k in ARRAYS:
+            for k in arrays:
                 a = d[k]
                 if k in base:
                     a = a[(1 if i else 0) :] + base[k]
@@ -58,7 +77,7 @@ def merge(out, shards):
         base["row_start"] = at["x"]
         base["set_ptr"] = at["set_cards"]
         base["set_start"] = at["set_ptr"] - 1
-    for k in ARRAYS:
+    for k in arrays:
         assert at[k] == total[k], (k, at[k], total[k])
         outs[k].flush()
     print(f"{out}: {total['kind']} rows, {total['x']} cards from {len(shards)} shards")
@@ -67,23 +86,31 @@ def merge(out, shards):
 class Played:
     """The played data of one policy (card: kind 0; set: kinds 1, 2)."""
 
-    def __init__(self, path, policy, held, strength):
-        d = {k: np.load(f"{path}/{k}.npy", mmap_mode="r") for k in ARRAYS}
+    def __init__(self, path, policy, held, strength, position, games=None, held_games=None):
+        d = {k: np.load(f"{path}/{k}.npy", mmap_mode="r") for k in ARRAYS + ((POSITION,) if position else ())}
         kind = np.asarray(d["kind"])
         rows = np.nonzero(kind == 0 if policy == "card" else kind > 0)[0]
-        self.d, self.kind, self.strength = d, kind, strength
+        self.d, self.kind, self.strength, self.position = d, kind, strength, position
         self.row_start = np.asarray(d["row_start"])
         self.set_start, self.set_ptr, self.set_cards = (np.asarray(d[k]) for k in ("set_start", "set_ptr", "set_cards"))
         self.played = np.asarray(d["played"])
         is_held = (np.asarray(d["game"])[rows] % held) == 0
         self.train, self.held = rows[~is_held], rows[is_held]
+        if games is not None:
+            self.train = self.train[np.isin(np.asarray(d["game"])[self.train], np.load(games))]
+        if held_games is not None:
+            self.held = self.held[np.isin(np.asarray(d["game"])[self.held], np.load(held_games))]
 
-    def features(self, cards):
+    def features(self, cards, rows, card_row):
+        """The cards' features (then their strengths, their rows' position features if wanted)."""
         x = np.asarray(self.d["x"][cards], dtype=np.float32)
         if self.strength:
             s = np.asarray(self.d["strength"][cards], dtype=np.float32)
             s[:, :3] /= STRENGTH_SCALE
             x = np.concatenate([x, s], 1)
+        if self.position:
+            pos = np.clip(np.asarray(self.d[POSITION][rows], dtype=np.float32), -POSITION_CLAMP, POSITION_CLAMP)
+            x = np.concatenate([x, pos[card_row]], 1)
         return x
 
     def batch(self, rows):
@@ -95,7 +122,7 @@ class Played:
         cards = np.repeat(a - np.cumsum(lens) + lens, lens) + np.arange(lens.sum())
         card_row = np.repeat(np.arange(len(rows)), lens)
         first_card = np.cumsum(lens) - lens
-        out = dict(x=self.features(cards), card_row=card_row, rank=np.asarray(self.d["rank"][cards], dtype=np.int64), n=len(rows))
+        out = dict(x=self.features(cards, rows, card_row), card_row=card_row, rank=np.asarray(self.d["rank"][cards], dtype=np.int64), n=len(rows))
         if (self.kind[rows] == 0).all():
             out["answer"] = first_card + self.played[rows]
             return out
@@ -114,7 +141,7 @@ class Played:
         return out
 
 
-def load_refs(paths, policy, clamp, strength):
+def load_refs(paths, policy, clamp, strength, position):
     """bot-card-refs rows with a spread, as batches' parts: features, values per candidate, sets."""
     rows = []
     for path in paths:
@@ -134,6 +161,9 @@ def load_refs(paths, policy, clamp, strength):
                     for i, s in enumerate(r["strengths"]):
                         if s is not None:
                             x[i, FEATURES:] = (*(np.array(s) / STRENGTH_SCALE), 1.0)
+                if position:
+                    assert "position" in r, f"{path}: no position features (bot-card-refs --annotate)"
+                    x = np.concatenate([x, np.tile(np.clip(np.array(r["position"], dtype=np.float32), -POSITION_CLAMP, POSITION_CLAMP), (len(x), 1))], 1)
                 order = r["order"] if "order" in r else r["rules"]
                 rank = np.empty(len(x), dtype=np.int64)
                 rank[np.array(order)] = np.arange(len(x))
@@ -159,16 +189,44 @@ def ref_batch(rows):
     return out
 
 
+def hint_index(x):
+    """Per card the select hint's index among HINTS (the features' hint one-hot)."""
+    return x[:, HINT0 : HINT0 + HINTS].argmax(1)
+
+
+def hint_heads(mode):
+    """Per hint (RULED's order) its head: one for all (none), per HINT_GROUPS (groups), per hint (hints)."""
+    if mode == "hints":
+        return list(range(HINTS))
+    if mode == "groups":
+        group = {h: i for i, hints in enumerate(HINT_GROUPS.values()) for h in hints.split()}
+        assert sorted(group) == sorted(RULED), "HINT_GROUPS: every hint in one group"
+        return [group[h] for h in RULED]
+    return [0] * HINTS
+
+
 class Net(torch.nn.Module):
-    def __init__(self, k, hidden):
+    """The net on standardized features: a hidden layer, then the output layer of the select hint's
+    head (`heads`: per hint its head)."""
+
+    def __init__(self, k, hidden, mu, sd, heads, hidden2=0):
         super().__init__()
+        self.register_buffer("mu", mu)
+        self.register_buffer("sd", sd)
+        self.register_buffer("heads", torch.as_tensor(heads, dtype=torch.long))
         self.l1 = torch.nn.Linear(k, hidden)
-        self.l2 = torch.nn.Linear(hidden, 1)
+        # (--hidden2: a second hidden layer)
+        self.l1b = torch.nn.Linear(hidden, hidden2) if hidden2 else None
+        self.l2 = torch.nn.Linear(hidden2 or hidden, max(heads) + 1)
         self.size = torch.nn.Parameter(torch.zeros(()))
         self.finish = torch.nn.Parameter(torch.zeros(()))
 
     def cards(self, x):
-        return self.l2(torch.relu(self.l1(x))).squeeze(-1)
+        h = torch.relu(self.l1((x - self.mu) / self.sd))
+        if self.l1b is not None:
+            h = torch.relu(self.l1b(h))
+        out = self.l2(h)
+        return out.gather(1, self.heads[hint_index(x)].unsqueeze(1)).squeeze(1)
 
 
 def tensors(b, dev):
@@ -214,16 +272,29 @@ def ranks_of(s, row, n, target_idx=None, v=None):
     return out
 
 
-def scorer_of(name, net, mu, sd, models):
+def scorer_of(name, net, models):
     """A scoring function of cards' features: the net, the rules' order or a model file."""
     if name == "net":
-        return lambda b: net.cards((b["x"] - mu) / sd), net.size, net.finish
+        return lambda b: net.cards(b["x"]), net.size, net.finish
     if name == "rules":
         return lambda b: -b["rank"].float(), 0.0, 0.0
     m = models[name]
-    w1, b1, w2 = (torch.tensor(m[k], dtype=torch.float32, device=mu.device) for k in ("w1", "b1", "w2"))
+    dev = net.mu.device
+    w1, b1 = (torch.tensor(m[k], dtype=torch.float32, device=dev) for k in ("w1", "b1"))
+    w2 = torch.tensor([h["w2"] for h in m.get("heads", [m])], device=dev)
+    b2 = torch.tensor([h["b2"] for h in m.get("heads", [m])], device=dev)
+    heads = torch.tensor(m.get("hint_heads", [0] * HINTS), device=dev)
     k = w1.shape[1]
-    return lambda b: torch.relu(b["x"][:, :k] @ w1.T + b1) @ w2 + m["b2"], m.get("size", 0.0), m.get("finish", 0.0)
+
+    def score(b):
+        x = b["x"][:, :k]
+        h = torch.relu(x @ w1.T + b1)
+        if "w1b" in m:
+            h = torch.relu(h @ torch.tensor(m["w1b"], device=dev).T + torch.tensor(m["b1b"], device=dev))
+        out = h @ w2.T + b2
+        return out.gather(1, heads[hint_index(x)].unsqueeze(1)).squeeze(1)
+
+    return score, m.get("size", 0.0), m.get("finish", 0.0)
 
 
 def main():
@@ -236,13 +307,19 @@ def main():
     ap.add_argument("--ref-weight", type=float, default=1.0)
     ap.add_argument("--ref-batch", type=int, default=256)
     ap.add_argument("--hidden", type=int, default=16)
+    ap.add_argument("--hidden2", type=int, default=0, help="a second hidden layer of this many units")
+    ap.add_argument("--heads", choices=["none", "groups", "hints"], default="none", help="an output layer per select hint group (HINT_GROUPS) or per hint")
+    ap.add_argument("--position", action="store_true", help="the position's features (a row's, every card's) as more features")
     ap.add_argument("--strength", action="store_true", help="each card's eval card-term strengths as 4 more features")
     ap.add_argument("--temp", type=float, default=500.0)
     ap.add_argument("--clamp", type=float, default=4000.0)
+    ap.add_argument("--games", help="train on these games' played rows only (an npy of game keys); held out: all games")
+    ap.add_argument("--held-games", help="evaluate on these held-out games only (an npy of game keys)")
     ap.add_argument("--held", type=int, default=20)
     ap.add_argument("--epochs", type=float, default=3.0, help="passes over the played data")
     ap.add_argument("--batch", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=3e-3)
+    ap.add_argument("--clip", type=float, default=1.0, help="the gradients' largest norm")
     ap.add_argument("--wd", type=float, default=1e-4)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--threads", type=int, default=16)
@@ -258,8 +335,9 @@ def main():
     rng = np.random.default_rng(a.seed)
     dev = torch.device(a.device)
 
-    played = Played(a.data, a.policy, a.held, a.strength) if a.data else None
-    refs = load_refs(a.refs, a.policy, a.clamp, a.strength)
+    assert not (a.position and a.strength), "--position or --strength (the bot reads the card's features, then the position's)"
+    played = Played(a.data, a.policy, a.held, a.strength, a.position, a.games, a.held_games) if a.data else None
+    refs = load_refs(a.refs, a.policy, a.clamp, a.strength, a.position)
     ref_held = [r for r in refs if zlib.crc32(r["game"].encode()) % 10 == 0]
     ref_train = [r for r in refs if zlib.crc32(r["game"].encode()) % 10 != 0]
     print(f"played: {len(played.train) if played else 0} train, {len(played.held) if played else 0} held out; references: {len(ref_train)} train, {len(ref_held)} held out", flush=True)
@@ -282,12 +360,13 @@ def main():
         with open(p) as f:
             models[os.path.basename(p)] = json.load(f)
 
-    net = Net(k, a.hidden).to(dev)
+    heads = hint_heads(a.heads)
+    net = Net(k, a.hidden, mu, sd, heads, a.hidden2).to(dev)
 
     def report(names):
         with torch.no_grad():
             for name in names:
-                score, size, finish = scorer_of(name, net, mu, sd, models)
+                score, size, finish = scorer_of(name, net, models)
                 parts = []
                 if held_batches:
                     hit1 = hit3 = n = 0
@@ -319,13 +398,13 @@ def main():
                 perm, at = rng.permutation(played.train), 0
             b = tensors(played.batch(perm[at : at + a.batch]), dev)
             at += a.batch
-            s, row = candidate_scores(net.cards((b["x"] - mu) / sd), b, net.size, net.finish)
+            s, row = candidate_scores(net.cards(b["x"]), b, net.size, net.finish)
             lp = -log_softmax_rows(s, row, b["n"])[b["answer"]].mean()
             loss = loss + lp
             loss_sum += lp.item()
         if ref_train and a.ref_weight > 0:
             rb = tensors(ref_batch([ref_train[i] for i in rng.integers(0, len(ref_train), a.ref_batch)]), dev)
-            s, row = candidate_scores(net.cards((rb["x"] - mu) / sd), rb, net.size, net.finish)
+            s, row = candidate_scores(net.cards(rb["x"]), rb, net.size, net.finish)
             v = rb["v"] - torch.full((rb["n"],), -1e30, device=dev).scatter_reduce(0, rb["v_row"], rb["v"], "amax")[rb["v_row"]]
             target = softmax_target(v, row, rb["n"], a.temp)
             lr_ = -(target * log_softmax_rows(s, row, rb["n"])).sum() / rb["n"]
@@ -333,6 +412,8 @@ def main():
             ref_sum += lr_.item()
         opt.zero_grad()
         loss.backward()
+        # (gradients' norm clipped: the position features' rare large values diverged without)
+        torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
         opt.step()
         sched.step()
         if (step + 1) % (steps_per_epoch // 4 or 1) == 0 or step == total - 1:
@@ -344,14 +425,19 @@ def main():
     w = net.l1.weight.detach().cpu() / sd.cpu()
     b1 = net.l1.bias.detach().cpu() - (net.l1.weight.detach().cpu() * (mu.cpu() / sd.cpu())).sum(1)
     model = {
-        "features": k,
+        "features": k - (POSITION_FEATURES if a.position else 0),
+        **({"position": POSITION_FEATURES} if a.position else {}),
         "w1": w.tolist(),
         "b1": b1.tolist(),
-        "w2": net.l2.weight.detach().cpu()[0].tolist(),
-        "b2": net.l2.bias.detach().cpu().item(),
+        **({"w1b": net.l1b.weight.detach().cpu().tolist(), "b1b": net.l1b.bias.detach().cpu().tolist()} if net.l1b is not None else {}),
         "trained_on": {"played": a.data, "refs": a.refs},
         "args": vars(a),
     }
+    w2, b2 = net.l2.weight.detach().cpu().tolist(), net.l2.bias.detach().cpu().tolist()
+    if len(b2) == 1:
+        model.update(w2=w2[0], b2=b2[0])
+    else:
+        model.update(heads=[{"w2": w, "b2": b} for w, b in zip(w2, b2)], hint_heads=heads)
     if a.policy == "set":
         model.update(size=net.size.item(), finish=net.finish.item())
     with open(a.out, "w") as f:
