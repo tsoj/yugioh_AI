@@ -168,7 +168,7 @@ pub fn card_features(d: &Duel, prompt: &Msg, hint: Option<u64>, rules: &[usize])
 /// searched at 2000 nodes). Held out, the references (4739): the best card first 0.534 (the rules
 /// 0.442; the earlier policy of the references alone 0.495), in the first 3 0.873 (0.813; 0.854);
 /// regret of the best of the first 3 201 LP (353; 240).
-const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_pl1_h256.json");
+const DEFAULT_POLICY: &str = include_str!("../../models/card_policy_nos_h256.json");
 
 /// The default set policy (`set_policy`): scripts/train_policy_played.py set --hidden 256
 /// --ref-weight 4: the search's answers in 634k decisions of several cards and sums of the
@@ -217,7 +217,7 @@ pub fn set_policy() -> Option<&'static CardPolicy> {
 /// rules' order), the built-in DEFAULT_POLICY otherwise.
 pub fn card_policy() -> Option<&'static CardPolicy> {
     static P: std::sync::OnceLock<Option<CardPolicy>> = std::sync::OnceLock::new();
-    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_pl1_h256.json")).as_ref()
+    P.get_or_init(|| CardPolicy::load("BOT_CARD_POLICY", DEFAULT_POLICY, "models/card_policy_nos_h256.json")).as_ref()
 }
 
 impl CardPolicy {
